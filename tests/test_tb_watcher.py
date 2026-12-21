@@ -21,12 +21,15 @@ from mbox_tailer import (
     read_new_messages,
 )
 from reporter import (
+    append_storm_hit,
     build_obsidian_uri,
+    render_daily_digest,
     render_obsidian_markdown,
     should_emit_alert,
     stitch_decision,
     write_obsidian_alert,
 )
+from router import route_email
 from sanitizer import REDACTED_SECRET, TokenVault, load_redact_dictionary, scrub_secrets_only
 from triage_agy import TriageDecision, triage_batch_with_agy
 
@@ -292,6 +295,186 @@ class TestReporterAndFallback(unittest.TestCase):
         self.assertTrue(decisions[0].is_fallback)
         self.assertEqual(decisions[1].severity, "info")
         self.assertFalse(decisions[1].should_notify)
+
+
+class TestRouterDigestAndStorm(unittest.TestCase):
+    def _cfg(self) -> dict:
+        return {
+            "drop_subject_regex": [
+                r"\[Ticket#\d+\]",
+                r"OOM2? killed a pod",
+                r"\(k8s-[a-z0-9_-]+:",
+            ],
+            "routing": {
+                "storm_cooldown_minutes": 60,
+                "drop_body_regex": ["View in Alertmanager"],
+                "always_immediate_folders": ["Compromised Mail Acc", "3WARE"],
+                "backup_folders": ["Other Backups", "Cron-Dumps"],
+                "routine_log_folders": ["LogWatch", "anacron", "MAILER-DEAMON"],
+                "known_ssh_ips": [],
+            },
+        }
+
+    def _email(self, folder: str, subject: str, body: str, sender: str = "root@srv01.corp-demo.net") -> ParsedEmail:
+        base = folder.split("/")[-1]
+        return ParsedEmail(
+            msg_key=f"mid:<{abs(hash(folder + subject + body))}@test>",
+            message_id="<id@test>",
+            folder_label=folder,
+            folder_basename=base,
+            mbox_path="/tmp/mbox",
+            sender=sender,
+            to="ops@corp-demo.net",
+            subject=subject,
+            date_raw="Mon, 21 Dec 2026 09:00:00 +0200",
+            date_iso="2026-12-21T09:00:00+02:00",
+            body_text=body,
+        )
+
+    def test_pipeline_heartbeat_vs_failure(self) -> None:
+        cfg = self._cfg()
+        ok_em = self._email(
+            "Local Folders/Pipeline",
+            "Pipeline Outbound PIPE-OUT-1797786287",
+            "Verification payload: PIPE-OUT-1797786287",
+        )
+        r_ok = route_email(ok_em, cfg)
+        self.assertEqual(r_ok.lane, "digest")
+        self.assertEqual(r_ok.category, "pipeline")
+        self.assertEqual(r_ok.status, "ok")
+        self.assertTrue(r_ok.is_pipeline_heartbeat)
+
+        fail_em = self._email(
+            "Local Folders/Pipeline",
+            "Pipeline Outbound delivery failure",
+            "Connection timed out sending verification probe",
+        )
+        r_fail = route_email(fail_em, cfg)
+        self.assertEqual(r_fail.lane, "immediate")
+        self.assertEqual(r_fail.status, "fail")
+
+    def test_backup_ok_vs_fail_and_benign_deprecation(self) -> None:
+        cfg = self._cfg()
+        ok_em = self._email(
+            "mail.corp-demo.net/Backups/Other Backups",
+            "Cron <root@bak01> /etc/scripts/rsshpt.sh root@192.168.10.20:22 1",
+            "HOSTNAME: web01.corp-demo.net\nDEPRECATION WARNING: rails timezone\nTARDUMP FINISHED",
+        )
+        r_ok = route_email(ok_em, cfg)
+        self.assertEqual(r_ok.lane, "digest")
+        self.assertEqual(r_ok.category, "backups")
+        self.assertEqual(r_ok.status, "ok")
+        self.assertEqual(r_ok.host, "web01.corp-demo.net")
+
+        fail_em = self._email(
+            "mail.corp-demo.net/Backups/Other Backups",
+            "Cron <root@bak01> /etc/scripts/rsshpt.sh root@192.168.10.20:22 1",
+            "HOSTNAME: web01.corp-demo.net\nrsync error: No space left on device (28)",
+        )
+        r_fail = route_email(fail_em, cfg)
+        self.assertEqual(r_fail.lane, "immediate")
+        self.assertEqual(r_fail.category, "backups")
+        self.assertEqual(r_fail.status, "fail")
+
+    def test_diskstatus_smart_passed_vs_failed(self) -> None:
+        cfg = self._cfg()
+        ok_em = self._email(
+            "Local Folders/Cron/diskstatus",
+            "Cron <root@storage01> /usr/local/etc/scripts/diskstatus",
+            "Status =>/dev/ada0:\nSMART overall-health self-assessment test result: PASSED\nError reporting for => ada0",
+        )
+        r_ok = route_email(ok_em, cfg)
+        self.assertEqual(r_ok.lane, "digest")
+        self.assertEqual(r_ok.status, "ok")
+
+        bad_em = self._email(
+            "Local Folders/Cron/diskstatus",
+            "Cron <root@storage01> /usr/local/etc/scripts/diskstatus",
+            "Status =>/dev/ada0:\nSMART overall-health self-assessment test result: FAILED",
+        )
+        r_bad = route_email(bad_em, cfg)
+        self.assertEqual(r_bad.lane, "immediate")
+        self.assertEqual(r_bad.status, "fail")
+
+    def test_ssh_root_login_private_vs_external_and_drops(self) -> None:
+        cfg = self._cfg()
+        priv_ssh = self._email(
+            "mail.corp-demo.net/INBOX",
+            "lfd on ns04.corp-demo.net: SSH login alert for user root from 192.168.10.25 (-)",
+            "Accepted publickey for root from 192.168.10.25",
+        )
+        r_priv = route_email(priv_ssh, cfg)
+        self.assertEqual(r_priv.lane, "digest")
+        self.assertEqual(r_priv.category, "ssh_root_logins")
+        self.assertEqual(r_priv.status, "ok")
+
+        ext_ssh = self._email(
+            "mail.corp-demo.net/INBOX",
+            "lfd on ns04.corp-demo.net: SSH login alert for user root from 93.184.216.34 (-)",
+            "Accepted password for root from 93.184.216.34",
+        )
+        r_ext = route_email(ext_ssh, cfg)
+        self.assertEqual(r_ext.lane, "immediate")
+        self.assertEqual(r_ext.status, "fail")
+
+        ticket = self._email("mail.corp-demo.net/INBOX", "Re: [Ticket#123456] Request failed", "Client reply")
+        self.assertEqual(route_email(ticket, cfg).lane, "drop")
+
+        k8s = self._email("Local Folders/ALERTS", "[5/5] : OOM2 killed a pod (k8s-prod:critical)", "View in Alertmanager")
+        self.assertEqual(route_email(k8s, cfg).lane, "drop")
+
+    def test_ssl_routine_to_digest_vs_expiration_immediate(self) -> None:
+        cfg = self._cfg()
+        routine_ssl = self._email("Local Folders/SSL", "SSL issue for shop-demo.org", "Auto-renew check failed")
+        r_routine = route_email(routine_ssl, cfg)
+        self.assertEqual(r_routine.lane, "digest")
+        self.assertEqual(r_routine.category, "ssl_notices")
+        self.assertEqual(r_routine.status, "warn")
+
+        mismatch_ssl = self._email("Local Folders/SSL", "SSL renew mismatch", "Mismatch detected")
+        self.assertEqual(route_email(mismatch_ssl, cfg).lane, "digest")
+
+        critical_ssl = self._email("Local Folders/SSL", "[CRITICAL][HIGH] NginxSslExpiration", "Wildcard cert expires in 5 days")
+        self.assertEqual(route_email(critical_ssl, cfg).lane, "immediate")
+
+    def test_daily_digest_and_storm_hit_append(self) -> None:
+        events = [
+            {
+                "event_iso": "2026-12-21T08:00:00+02:00",
+                "lane": "digest",
+                "category": "backups",
+                "status": "ok",
+                "host": "web01.corp-demo.net",
+                "folder": "Backups/Other Backups",
+                "subject": "rsshpt",
+                "detail": "Backup OK on web01.corp-demo.net",
+                "note_name": "",
+            },
+            {
+                "event_iso": "2026-12-21T08:15:00+02:00",
+                "lane": "immediate",
+                "category": "backups",
+                "status": "fail",
+                "host": "db02.corp-demo.net",
+                "folder": "Backups/Other Backups",
+                "subject": "rsshpt fail",
+                "detail": "Backup failed on db02.corp-demo.net (No space left)",
+                "note_name": "081500_critical_backup-failed-db02",
+            },
+        ]
+        md = render_daily_digest("2026-12-21", events, pipeline_last_seen_iso="2026-12-21T09:00:00+02:00")
+        self.assertIn("Verdict: 1 Failure(s) / Escalation(s) Detected", md)
+        self.assertIn("1/2 OK", md)
+        self.assertIn("[[081500_critical_backup-failed-db02]]", md)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            note = Path(tmp) / "alert.md"
+            note.write_text("# [CRITICAL] Test Alert\n", encoding="utf-8")
+            self.assertTrue(append_storm_hit(note, 2, "2026-12-21T09:05:00+02:00", "Host down"))
+            self.assertTrue(append_storm_hit(note, 3, "2026-12-21T09:10:00+02:00", "Host down"))
+            txt = note.read_text(encoding="utf-8")
+            self.assertIn("Occurrence **#2**", txt)
+            self.assertIn("Occurrence **#3**", txt)
 
 
 if __name__ == "__main__":

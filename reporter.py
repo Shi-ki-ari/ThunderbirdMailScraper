@@ -173,6 +173,194 @@ def write_obsidian_alert(
     return target
 
 
+def append_storm_hit(note_path: Path, hit_count: int, timestamp_iso: str, subject: str) -> bool:
+    """Append a storm-suppression line to an existing alert note instead of creating duplicate notes."""
+    if not note_path.is_file():
+        return False
+    marker = "## Repeated Occurrences (Storm-Grouped)"
+    existing = note_path.read_text(encoding="utf-8")
+    entry = f"- `{timestamp_iso}` — Occurrence **#{hit_count}** (suppressed duplicate notification): {subject[:120]}"
+    if marker in existing:
+        updated = existing.rstrip() + "\n" + entry + "\n"
+    else:
+        updated = existing.rstrip() + f"\n\n{marker}\n{entry}\n"
+    note_path.write_text(updated, encoding="utf-8")
+    return True
+
+
+CATEGORY_LABELS = {
+    "backups": "Backups",
+    "pipeline": "Pipeline Heartbeat",
+    "disk_health": "Disk SMART Health",
+    "ssh_root_logins": "Root / SSH Logins",
+    "firewall_blocks": "Firewall / LFD Blocks",
+    "cron_logs": "Cron & System Logs",
+    "ssl_notices": "SSL Notices",
+    "hosting_advisories": "Hosting Advisories",
+    "security_notices": "Security Notices",
+    "infra_alerts": "Infra & Service Alerts",
+    "general": "Other Infra / Mail",
+}
+
+
+def render_daily_digest(
+    day_str: str,
+    events: List[Dict[str, str]],
+    pipeline_last_seen_iso: Optional[str] = None,
+    pipeline_stale: bool = False,
+) -> str:
+    """Render one living Obsidian Daily Verdict Digest note summarizing routine checks & failures."""
+    now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+
+    failures = [e for e in events if e.get("status") == "fail"]
+    warnings = [e for e in events if e.get("status") == "warn"]
+    total = len(events)
+
+    by_cat: Dict[str, List[Dict[str, str]]] = {}
+    for ev in events:
+        by_cat.setdefault(ev.get("category", "general"), []).append(ev)
+
+    if failures or pipeline_stale:
+        verdict_type = "danger"
+        verdict_headline = (
+            f"Verdict: {len(failures)} Failure(s) / Escalation(s) Detected"
+            + (" + Pipeline Watchdog Stale" if pipeline_stale else "")
+        )
+        verdict_body = (
+            f"{total} events tracked today: **{len(failures)} failed/escalated**, "
+            f"**{len(warnings)} warning(s)**, **{total - len(failures) - len(warnings)} OK/info**."
+        )
+    elif warnings:
+        verdict_type = "warning"
+        verdict_headline = f"Verdict: Routine Checks Healthy ({len(warnings)} Minor Warning(s))"
+        verdict_body = (
+            f"{total} events tracked today with **0 failures** and **{len(warnings)} warning/advisory item(s)**."
+        )
+    else:
+        verdict_type = "success"
+        verdict_headline = "Verdict: All Routine Infrastructure Checks Nominal"
+        verdict_body = (
+            f"{total} events tracked today — backups, disk checks, cron jobs, and pipeline heartbeats are clean."
+            if total > 0
+            else "No routine events recorded yet today."
+        )
+
+    lines: List[str] = [
+        "---",
+        "type: mail-digest",
+        f"date: {json.dumps(day_str)}",
+        f"updated: {json.dumps(now_iso)}",
+        f"total_events: {total}",
+        f"failures: {len(failures)}",
+        f"warnings: {len(warnings)}",
+        "tags:",
+        "  - mail-digest",
+        "---",
+        "",
+        f"# Daily Infrastructure Mail Digest — {day_str}",
+        "",
+        f"> [!{verdict_type}] {verdict_headline}",
+        f"> {verdict_body}",
+        f"> *(Last updated: `{now_iso}`)*",
+        "",
+        "## Category Rollup",
+        "",
+        "| Category | Total | OK / Info | Warn | Fail | Status |",
+        "| --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+
+    ordered_cats = [c for c in CATEGORY_LABELS if c in by_cat] + [
+        c for c in sorted(by_cat) if c not in CATEGORY_LABELS
+    ]
+    if not ordered_cats:
+        lines.append("| *(no events yet)* | 0 | 0 | 0 | 0 | — |")
+    else:
+        for cat in ordered_cats:
+            cat_events = by_cat[cat]
+            c_fail = sum(1 for e in cat_events if e["status"] == "fail")
+            c_warn = sum(1 for e in cat_events if e["status"] == "warn")
+            c_ok = len(cat_events) - c_fail - c_warn
+            badge = "FAIL" if c_fail else ("WARN" if c_warn else "OK")
+            label = CATEGORY_LABELS.get(cat, cat)
+            lines.append(f"| {label} | {len(cat_events)} | {c_ok} | {c_warn} | {c_fail} | **{badge}** |")
+
+    if pipeline_last_seen_iso:
+        pipe_state = "STALE / MISSING" if pipeline_stale else "Healthy"
+        lines.append("")
+        lines.append(f"- **Pipeline Watchdog:** {pipe_state} (last heartbeat: `{pipeline_last_seen_iso}`)")
+
+    if failures:
+        lines.extend(["", "## Failures & Escalated Alerts", ""])
+        for ev in failures:
+            ts_short = ev["event_iso"][11:19] if len(ev["event_iso"]) >= 19 else ev["event_iso"]
+            link = f" → [[{ev['note_name']}]]" if ev.get("note_name") else ""
+            lines.append(
+                f"- `{ts_short}` **[{CATEGORY_LABELS.get(ev['category'], ev['category'])}]** "
+                f"`{ev['host']}` — {ev['detail']}{link}"
+            )
+
+    # Backup summary details
+    backup_events = by_cat.get("backups", [])
+    if backup_events:
+        ok_b = [e for e in backup_events if e["status"] == "ok"]
+        bad_b = [e for e in backup_events if e["status"] != "ok"]
+        unique_hosts = sorted({e["host"] for e in ok_b})
+        lines.extend(["", "## Backups Verdict", ""])
+        lines.append(
+            f"- **{len(ok_b)}/{len(backup_events)} OK** across {len(unique_hosts)} host(s)."
+        )
+        for ev in bad_b:
+            link = f" → [[{ev['note_name']}]]" if ev.get("note_name") else ""
+            lines.append(f"- **{ev['status'].upper()}** `{ev['host']}`: {ev['detail']}{link}")
+
+    # Root / SSH login summary
+    ssh_events = by_cat.get("ssh_root_logins", [])
+    if ssh_events:
+        lines.extend(["", "## Root / SSH Logins", ""])
+        by_detail: Dict[str, int] = {}
+        for ev in ssh_events:
+            key = f"{'🚨 ' if ev['status'] == 'fail' else ''}{ev['detail']}"
+            by_detail[key] = by_detail.get(key, 0) + 1
+        for detail_key, count in sorted(by_detail.items(), key=lambda kv: (-kv[1], kv[0])):
+            suffix = f" ({count}x)" if count > 1 else ""
+            lines.append(f"- {detail_key}{suffix}")
+
+    # Warnings / advisories rollup (grouped by host + detail to avoid clutter)
+    non_backup_warns = [e for e in warnings if e["category"] != "backups"]
+    if non_backup_warns:
+        lines.extend(["", "## Advisories & Warnings", ""])
+        grouped_w: Dict[str, int] = {}
+        for ev in non_backup_warns:
+            k = f"`{ev['host']}` — {ev['detail']}"
+            grouped_w[k] = grouped_w.get(k, 0) + 1
+        for k, cnt in sorted(grouped_w.items(), key=lambda kv: (-kv[1], kv[0]))[:25]:
+            suffix = f" ({cnt}x)" if cnt > 1 else ""
+            lines.append(f"- {k}{suffix}")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_daily_digest(
+    alerts_dir: Path,
+    day_str: str,
+    events: List[Dict[str, str]],
+    pipeline_last_seen_iso: Optional[str] = None,
+    pipeline_stale: bool = False,
+) -> Path:
+    day_dir = alerts_dir / day_str
+    day_dir.mkdir(parents=True, exist_ok=True)
+    target = day_dir / f"Daily Digest - {day_str}.md"
+    content = render_daily_digest(
+        day_str=day_str,
+        events=events,
+        pipeline_last_seen_iso=pipeline_last_seen_iso,
+        pipeline_stale=pipeline_stale,
+    )
+    target.write_text(content, encoding="utf-8")
+    return target
+
+
 def build_obsidian_uri(vault_name: str, alerts_dir: Path, note_path: Path) -> str:
     """Build an `obsidian://open?vault=...&file=...` URI for direct click-to-open."""
     vault_root = alerts_dir.parent

@@ -348,6 +348,34 @@ class StateDB:
                 subject TEXT NOT NULL,
                 first_seen_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS digest_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                day TEXT NOT NULL,
+                event_iso TEXT NOT NULL,
+                lane TEXT NOT NULL,
+                category TEXT NOT NULL,
+                status TEXT NOT NULL,
+                host TEXT NOT NULL,
+                folder TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                note_name TEXT NOT NULL DEFAULT '',
+                msg_key TEXT UNIQUE NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pipeline_state (
+                key TEXT PRIMARY KEY,
+                last_seen_ts REAL NOT NULL,
+                last_seen_iso TEXT NOT NULL,
+                last_alert_ts REAL NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS storm_cache (
+                storm_key TEXT PRIMARY KEY,
+                note_path TEXT NOT NULL,
+                hit_count INTEGER NOT NULL DEFAULT 1,
+                first_seen_ts REAL NOT NULL,
+                last_seen_ts REAL NOT NULL,
+                last_notified_ts REAL NOT NULL
+            );
             """
         )
         self.conn.commit()
@@ -392,6 +420,121 @@ class StateDB:
             VALUES (?, ?, ?, ?)
             """,
             (email_obj.msg_key, email_obj.folder_label, email_obj.subject[:200], now),
+        )
+        self.conn.commit()
+
+    def record_digest_event(
+        self,
+        day: str,
+        event_iso: str,
+        lane: str,
+        category: str,
+        status: str,
+        host: str,
+        folder: str,
+        subject: str,
+        detail: str,
+        msg_key: str,
+        note_name: str = "",
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO digest_events (
+                day, event_iso, lane, category, status, host, folder, subject, detail, note_name, msg_key
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(msg_key) DO UPDATE SET
+                status = excluded.status,
+                detail = excluded.detail,
+                note_name = CASE WHEN excluded.note_name != '' THEN excluded.note_name ELSE digest_events.note_name END
+            """,
+            (
+                day,
+                event_iso,
+                lane,
+                category,
+                status,
+                host[:120],
+                folder[:120],
+                subject[:200],
+                detail[:300],
+                note_name[:200],
+                msg_key,
+            ),
+        )
+        self.conn.commit()
+
+    def get_digest_events(self, day: str) -> List[dict]:
+        cur = self.conn.execute(
+            """
+            SELECT event_iso, lane, category, status, host, folder, subject, detail, note_name, msg_key
+            FROM digest_events
+            WHERE day = ?
+            ORDER BY event_iso ASC
+            """,
+            (day,),
+        )
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def record_pipeline_heartbeat(self, ts: float, iso_str: str) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO pipeline_state (key, last_seen_ts, last_seen_iso, last_alert_ts)
+            VALUES ('global', ?, ?, 0)
+            ON CONFLICT(key) DO UPDATE SET
+                last_seen_ts = CASE WHEN excluded.last_seen_ts > pipeline_state.last_seen_ts THEN excluded.last_seen_ts ELSE pipeline_state.last_seen_ts END,
+                last_seen_iso = CASE WHEN excluded.last_seen_ts > pipeline_state.last_seen_ts THEN excluded.last_seen_iso ELSE pipeline_state.last_seen_iso END
+            """,
+            (ts, iso_str),
+        )
+        self.conn.commit()
+
+    def get_pipeline_state(self) -> Optional[Tuple[float, str, float]]:
+        row = self.conn.execute(
+            "SELECT last_seen_ts, last_seen_iso, last_alert_ts FROM pipeline_state WHERE key = 'global'"
+        ).fetchone()
+        return (float(row[0]), str(row[1]), float(row[2])) if row else None
+
+    def mark_pipeline_alerted(self, alert_ts: float) -> None:
+        self.conn.execute(
+            "UPDATE pipeline_state SET last_alert_ts = ? WHERE key = 'global'",
+            (alert_ts,),
+        )
+        self.conn.commit()
+
+    def check_storm_cooldown(self, storm_key: str, now_ts: float, cooldown_seconds: int) -> Optional[Tuple[str, int]]:
+        """If storm_key was notified within cooldown_seconds, increment hit_count and return (note_path, hit_count)."""
+        row = self.conn.execute(
+            "SELECT note_path, hit_count, last_notified_ts FROM storm_cache WHERE storm_key = ?",
+            (storm_key,),
+        ).fetchone()
+        if not row:
+            return None
+        note_path, hit_count, last_notified_ts = str(row[0]), int(row[1]), float(row[2])
+        if (now_ts - last_notified_ts) < cooldown_seconds:
+            new_count = hit_count + 1
+            self.conn.execute(
+                "UPDATE storm_cache SET hit_count = ?, last_seen_ts = ? WHERE storm_key = ?",
+                (new_count, now_ts, storm_key),
+            )
+            self.conn.commit()
+            return (note_path, new_count)
+        return None
+
+    def record_storm_note(self, storm_key: str, note_path: str, now_ts: float) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO storm_cache (storm_key, note_path, hit_count, first_seen_ts, last_seen_ts, last_notified_ts)
+            VALUES (?, ?, 1, ?, ?, ?)
+            ON CONFLICT(storm_key) DO UPDATE SET
+                note_path = excluded.note_path,
+                hit_count = 1,
+                first_seen_ts = excluded.first_seen_ts,
+                last_seen_ts = excluded.last_seen_ts,
+                last_notified_ts = excluded.last_notified_ts
+            """,
+            (storm_key, note_path, now_ts, now_ts, now_ts),
         )
         self.conn.commit()
 

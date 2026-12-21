@@ -7,7 +7,10 @@
     "Sent",
     "Drafts",
     "Templates",
-    "Archives"
+    "Archives",
+    "OTRS",
+    "Tickets",
+    "Kubernetes Firing"
   ],
   "exclude_extensions": [
     ".msf",
@@ -22,12 +25,46 @@
   "critical_fallback_folders": [
     "ALERTS",
     "RAID",
-    "HostDown"
+    "HostDown",
+    "Compromised"
   ],
   "drop_subject_regex": [
     "^\\s*(out of office|automatic reply|auto-reply)",
-    "backup completed successfully"
+    "\\[Ticket#\\d+\\]",
+    "OOM2? killed a pod",
+    "\\(k8s-[a-z0-9_-]+:"
   ],
+  "routing": {
+    "storm_cooldown_minutes": 60,
+    "drop_body_regex": [
+      "View in Alertmanager"
+    ],
+    "always_immediate_folders": [
+      "RAID",
+      "HostDown",
+      "Compromised"
+    ],
+    "backup_folders": [
+      "Other Backups",
+      "Cron-Dumps"
+    ],
+    "routine_log_folders": [
+      "LogWatch",
+      "Mail statistics",
+      "anacron",
+      "Anacron job",
+      "MAILER-DEAMON"
+    ],
+    "uptime_monitor_folders": [
+      "UptimeMonitor"
+    ],
+    "known_ssh_ips": []
+  },
+  "pipeline_watchdog": {
+    "enabled": true,
+    "max_silence_minutes": 30,
+    "alert_cooldown_minutes": 60
+  },
   "max_body_chars_for_llm": 4000,
   "max_excerpt_lines": 40,
   "max_emails_per_agy_batch": 6,
