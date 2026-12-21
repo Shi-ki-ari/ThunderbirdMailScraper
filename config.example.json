@@ -1,0 +1,46 @@
+{
+  "thunderbird_profile": "/home/<USER>/snap/thunderbird/common/.thunderbird/<PROFILE>.default",
+  "watch_roots": ["ImapMail", "Mail"],
+  "exclude_folder_names": [
+    "Trash",
+    "Junk",
+    "Sent",
+    "Drafts",
+    "Templates",
+    "Archives"
+  ],
+  "exclude_extensions": [
+    ".msf",
+    ".dat",
+    ".html",
+    ".json",
+    ".sqlite",
+    ".wdseml",
+    ".bak",
+    ".tmp"
+  ],
+  "critical_fallback_folders": [
+    "ALERTS",
+    "RAID",
+    "HostDown"
+  ],
+  "drop_subject_regex": [
+    "^\\s*(out of office|automatic reply|auto-reply)",
+    "backup completed successfully"
+  ],
+  "max_body_chars_for_llm": 4000,
+  "max_excerpt_lines": 40,
+  "max_emails_per_agy_batch": 6,
+  "agy": {
+    "binary": "agy",
+    "model": "gemini-4-carbon-low",
+    "timeout_seconds": 90
+  },
+  "obsidian": {
+    "vault_name": "MyVault",
+    "alerts_dir": "/home/<USER>/Documents/MyVault/Mail Alerts"
+  },
+  "state_dir": "/home/<USER>/.local/state/tb-watcher",
+  "notify_min_severity": "important",
+  "redact_dictionary_path": "/home/<USER>/scripts/tb-watcher/redact_dictionary.txt"
+}

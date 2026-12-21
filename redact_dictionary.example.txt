@@ -1,0 +1,9 @@
+# Optional custom redaction terms that regex cannot automatically guess
+# (e.g., plain company names, client names, or colleague names written without @domain).
+# Copy this file to redact_dictionary.txt (gitignored) and add entries as needed.
+#
+# Format (one entry per line, lines starting with # are ignored):
+#   CORP:ExampleCorp
+#   CLIENT:Acme GmbH
+#   PERSON:Jane Doe
+#   PlainTermWithoutCategory

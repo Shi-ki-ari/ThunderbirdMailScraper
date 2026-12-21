@@ -1,0 +1,15 @@
+# Local private configuration & custom redaction terms
+config.json
+redact_dictionary.txt
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime state, logs, and locks (stored in ~/.local/state by default)
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.lock

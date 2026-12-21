@@ -1,0 +1,52 @@
+{
+  "type": "object",
+  "properties": {
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "email_index": {
+            "type": "integer",
+            "description": "Zero-based index matching the input email_index."
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["ignore", "info", "important", "critical"]
+          },
+          "should_notify": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string",
+            "description": "Concise 5-12 word headline summarizing the issue."
+          },
+          "why_important": {
+            "type": "string",
+            "description": "1-3 concrete sentences explaining operational/business impact and why it requires attention (or why it can be ignored)."
+          },
+          "summary": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "2-5 concise bullet points summarizing what happened and key facts."
+          },
+          "recommended_actions": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Concrete next troubleshooting or follow-up steps (empty array if ignore/info)."
+          }
+        },
+        "required": [
+          "email_index",
+          "severity",
+          "should_notify",
+          "title",
+          "why_important",
+          "summary",
+          "recommended_actions"
+        ]
+      }
+    }
+  },
+  "required": ["results"]
+}

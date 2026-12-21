@@ -1,0 +1,9 @@
+[Unit]
+Description=Thunderbird Critical Mail Watcher (tb-watcher)
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/scripts/tb-watcher/tb_watcher.py --once
+Nice=10
+IOSchedulingClass=idle
