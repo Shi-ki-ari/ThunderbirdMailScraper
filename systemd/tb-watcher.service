@@ -5,5 +5,7 @@ After=graphical-session.target
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 %h/scripts/tb-watcher/tb_watcher.py --once
+KillMode=process
+TimeoutStartSec=300
 Nice=10
 IOSchedulingClass=idle

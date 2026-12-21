@@ -361,6 +361,71 @@ def write_daily_digest(
     return target
 
 
+DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+PINNED_FRONTMATTER_RE = re.compile(r"(?im)^(?:status:\s*pinned|keep:\s*true)\s*$")
+
+
+def _is_pinned_note(md_path: Path) -> bool:
+    """Return True if the note's YAML frontmatter marks status: pinned or keep: true."""
+    try:
+        head = md_path.read_text(encoding="utf-8", errors="replace")[:1500]
+    except OSError:
+        return True
+    if not head.startswith("---"):
+        return False
+    end = head.find("\n---", 3)
+    if end == -1:
+        return False
+    frontmatter = head[3:end]
+    return bool(PINNED_FRONTMATTER_RE.search(frontmatter))
+
+
+def prune_old_alerts(
+    alerts_dir: Path,
+    retention_days: int,
+    dry_run: bool = False,
+    today: Optional[datetime] = None,
+) -> Dict[str, int]:
+    """Delete YYYY-MM-DD alert notes older than retention_days, preserving pinned notes."""
+    stats = {"deleted_files": 0, "deleted_dirs": 0, "preserved_pinned": 0}
+    if retention_days <= 0 or not alerts_dir.is_dir():
+        return stats
+
+    from datetime import timedelta
+
+    ref_now = today or datetime.now().astimezone()
+    cutoff_day = (ref_now - timedelta(days=retention_days)).strftime("%Y-%m-%d")
+
+    for entry in sorted(alerts_dir.iterdir()):
+        if not entry.is_dir() or not DATE_DIR_RE.match(entry.name):
+            continue
+        if entry.name >= cutoff_day:
+            continue
+
+        remaining = False
+        for child in sorted(entry.iterdir()):
+            if child.is_file() and child.suffix.lower() == ".md":
+                if _is_pinned_note(child):
+                    stats["preserved_pinned"] += 1
+                    remaining = True
+                    continue
+                if not dry_run:
+                    child.unlink(missing_ok=True)
+                stats["deleted_files"] += 1
+            else:
+                remaining = True
+
+        if not remaining:
+            if not dry_run:
+                try:
+                    entry.rmdir()
+                except OSError:
+                    continue
+            stats["deleted_dirs"] += 1
+
+    return stats
+
+
 def build_obsidian_uri(vault_name: str, alerts_dir: Path, note_path: Path) -> str:
     """Build an `obsidian://open?vault=...&file=...` URI for direct click-to-open."""
     vault_root = alerts_dir.parent

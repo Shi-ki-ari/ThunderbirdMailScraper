@@ -1,9 +1,10 @@
 [Unit]
-Description=Run Thunderbird Critical Mail Watcher every 2 minutes
+Description=Run Thunderbird Critical Mail Watcher every 5 minutes
 
 [Timer]
 OnBootSec=1min
-OnUnitActiveSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=15s
 Persistent=false
 
 [Install]

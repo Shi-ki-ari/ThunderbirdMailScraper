@@ -39,9 +39,23 @@ Read-only Thunderbird mbox watcher for Linux/KDE with a **3-lane router** (`drop
    # Verify KDE popup -> "Open in Obsidian" click action
    python3 tb_watcher.py --test-notify
 
+   # Preview / run retention cleanup (deletes notes older than retention_days unless status: pinned / keep: true)
+   python3 tb_watcher.py --prune --prune-dry-run
+   python3 tb_watcher.py --prune
+
    # Record current EOF offsets so historical mail is not scanned
    python3 tb_watcher.py --bootstrap
 
    # Process newly arrived mail once
    python3 tb_watcher.py --once
    ```
+
+## Background Timer (`systemd --user`)
+
+```bash
+mkdir -p ~/.config/systemd/user
+ln -sf ~/scripts/tb-watcher/systemd/tb-watcher.service ~/.config/systemd/user/
+ln -sf ~/scripts/tb-watcher/systemd/tb-watcher.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now tb-watcher.timer
+```

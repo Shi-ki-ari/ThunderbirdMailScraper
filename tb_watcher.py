@@ -29,6 +29,7 @@ from mbox_tailer import (
 )
 from reporter import (
     append_storm_hit,
+    prune_old_alerts,
     send_kde_notification,
     should_emit_alert,
     stitch_decision,
@@ -345,6 +346,30 @@ def cmd_digest(cfg: Dict[str, Any], day_str: Optional[str], logger: logging.Logg
     return 0
 
 
+def cmd_prune(cfg: Dict[str, Any], dry_run: bool, logger: logging.Logger) -> int:
+    retention_days = int(cfg.get("obsidian", {}).get("retention_days", 7))
+    alerts_dir = Path(cfg["obsidian"]["alerts_dir"])
+    note_stats = prune_old_alerts(alerts_dir, retention_days=retention_days, dry_run=dry_run)
+    db_stats: Dict[str, int] = {}
+    if not dry_run:
+        state = StateDB(Path(cfg["state_dir"]) / "state.db")
+        try:
+            db_stats = state.prune_old_records(digest_keep_days=max(14, retention_days))
+        finally:
+            state.close()
+    prefix = "[DRY-RUN] " if dry_run else ""
+    logger.info(
+        "%sRetention prune (%d days): deleted_notes=%d, deleted_dirs=%d, preserved_pinned=%d, db_pruned=%s",
+        prefix,
+        retention_days,
+        note_stats["deleted_files"],
+        note_stats["deleted_dirs"],
+        note_stats["preserved_pinned"],
+        db_stats or "skipped",
+    )
+    return 0
+
+
 def cmd_test_notify(cfg: Dict[str, Any], logger: logging.Logger) -> int:
     alerts_dir = Path(cfg["obsidian"]["alerts_dir"])
     vault_name = cfg["obsidian"]["vault_name"]
@@ -619,13 +644,24 @@ def cmd_once(
             new_emails = read_new_messages(folders, state)
             if limit is not None and limit > 0:
                 new_emails = new_emails[:limit]
-            return process_emails_live(
+            rc = process_emails_live(
                 new_emails,
                 cfg,
                 logger,
                 state=state,
                 force_notify=force_notify,
             )
+            retention_days = int(cfg.get("obsidian", {}).get("retention_days", 0))
+            if retention_days > 0:
+                stats = prune_old_alerts(Path(cfg["obsidian"]["alerts_dir"]), retention_days=retention_days)
+                if stats["deleted_files"] or stats["deleted_dirs"]:
+                    logger.info(
+                        "Auto-pruned alerts older than %d days: %s",
+                        retention_days,
+                        stats,
+                    )
+                state.prune_old_records(digest_keep_days=max(14, retention_days))
+            return rc
         finally:
             state.close()
 
@@ -670,6 +706,7 @@ def main() -> int:
     mode.add_argument("--dry-run", action="store_true", help="Inspect recent emails, routing, and redaction without calling agy -p")
     mode.add_argument("--simulate-routing", action="store_true", help="Show 3-lane routing stats across last N emails (zero LLM calls)")
     mode.add_argument("--digest", action="store_true", help="Regenerate the Daily Digest note for today (or --day)")
+    mode.add_argument("--prune", action="store_true", help="Delete alert notes older than retention_days (preserves status: pinned / keep: true)")
     mode.add_argument("--test-last", type=int, metavar="N", help="Run live end-to-end triage on last N emails without advancing offsets")
     mode.add_argument("--test-notify", action="store_true", help="Create a sample alert note and fire a test KDE notification")
     mode.add_argument("--once", action="store_true", help="Run one incremental cycle on newly arrived emails")
@@ -678,6 +715,7 @@ def main() -> int:
     parser.add_argument("--folder", type=str, default=None, help="Filter folder path substring (for --dry-run / --simulate-routing / --test-last)")
     parser.add_argument("--day", type=str, default=None, help="Date YYYY-MM-DD for --digest (default: today)")
     parser.add_argument("--show-sanitized", action="store_true", help="Print scrubbed payload and token map in --dry-run")
+    parser.add_argument("--prune-dry-run", action="store_true", help="Preview --prune deletions without deleting files")
     parser.add_argument("--limit", type=int, default=None, help="Max new emails to process in --once")
     parser.add_argument("--force-notify", action="store_true", help="Write Obsidian note & notify regardless of severity (useful for testing)")
 
@@ -695,6 +733,8 @@ def main() -> int:
         return cmd_dry_run(cfg, args.last, args.folder, args.show_sanitized)
     if args.digest:
         return cmd_digest(cfg, args.day, logger)
+    if args.prune:
+        return cmd_prune(cfg, args.prune_dry_run, logger)
     if args.test_notify:
         return cmd_test_notify(cfg, logger)
     if args.test_last is not None:

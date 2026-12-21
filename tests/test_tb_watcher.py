@@ -23,6 +23,7 @@ from mbox_tailer import (
 from reporter import (
     append_storm_hit,
     build_obsidian_uri,
+    prune_old_alerts,
     render_daily_digest,
     render_obsidian_markdown,
     should_emit_alert,
@@ -436,6 +437,82 @@ class TestRouterDigestAndStorm(unittest.TestCase):
 
         critical_ssl = self._email("Local Folders/SSL", "[CRITICAL][HIGH] NginxSslExpiration", "Wildcard cert expires in 5 days")
         self.assertEqual(route_email(critical_ssl, cfg).lane, "immediate")
+
+    def test_cross_folder_backups_cpanel_and_daily_runs(self) -> None:
+        cfg = self._cfg()
+        vz_ok = self._email("mail.corp-demo.net/INBOX", "vzdump backup status (kvm01.corp-demo.net): backup successful", "All VMs OK")
+        r_vz = route_email(vz_ok, cfg)
+        self.assertEqual(r_vz.lane, "digest")
+        self.assertEqual(r_vz.category, "backups")
+        self.assertEqual(r_vz.host, "kvm01.corp-demo.net")
+
+        vz_fail = self._email("mail.corp-demo.net/INBOX", "vzdump backup status (kvm01.corp-demo.net): backup failed", "Error 28")
+        self.assertEqual(route_email(vz_fail, cfg).lane, "immediate")
+
+        etcd_ok = self._email("mail.corp-demo.net/INBOX", "etcd01.corp-demo.net etcd backups", "Snapshot created cleanly")
+        self.assertEqual(route_email(etcd_ok, cfg).lane, "digest")
+
+        no_route = self._email("mail.corp-demo.net/Backups/Other Backups", "Cron <root@bak01> /etc/scripts/rsshpt.sh root@10.0.0.5:22 1", "ssh: connect to host 10.0.0.5 port 22: No route to host")
+        r_nr = route_email(no_route, cfg)
+        self.assertEqual(r_nr.lane, "immediate")
+        self.assertIn("No route to host", r_nr.escalate_reason)
+
+        daily = self._email("mail.corp-demo.net/INBOX", "gw02.corp-demo.net daily run output", "Checking disk status: OK")
+        self.assertEqual(route_email(daily, cfg).lane, "digest")
+
+        apt_drop = self._email("Local Folders/UNSORTED EMAILS", "Cron <root@node01> sleep $(grep -m5 -ao '[0-1][0-2][0-9]' /dev/urandom)", "packages")
+        self.assertEqual(route_email(apt_drop, cfg).lane, "drop")
+
+        lve_drop = self._email("Local Folders/temp/cpanel", "[srv01.corp-demo.net] The application lvemanager has been registered with AppConfig", "ok")
+        self.assertEqual(route_email(lve_drop, cfg).lane, "drop")
+
+        p0f_flap = self._email("Local Folders/temp/cpanel", "[srv01.corp-demo.net] FAILED: p0f (10.0.0.5)", "p0f down")
+        self.assertEqual(route_email(p0f_flap, cfg).lane, "digest")
+
+        exim_fail = self._email("Local Folders/temp/cpanel", "[srv01.corp-demo.net] FAILED: exim (10.0.0.5)", "exim failed to restart")
+        self.assertEqual(route_email(exim_fail, cfg).lane, "immediate")
+
+        open_ports = self._email("Local Folders/ALERTS", "Open Ports Alert", "IP PORT\n10.0.0.5 21")
+        self.assertEqual(route_email(open_ports, cfg).lane, "digest")
+
+        gitlab_ok = self._email(
+            "mail.corp-demo.net/Backups/Other Backups",
+            "Cron <root@gitlab> /etc/scripts/gitlab_backup.sh",
+            "DEPRECATION WARNING: rails\n2026-12-21 01:53:44 UTC -- Backup 1797816664_2026_12_21_19.6.4 is done.",
+        )
+        self.assertEqual(route_email(gitlab_ok, cfg).lane, "digest")
+
+        pkg_ver = self._email("Local Folders/UNSORTED EMAILS", "Cron <root@gw01> /usr/sbin/pkg update; /usr/sbin/pkg version -vl '<'", "curl <")
+        self.assertEqual(route_email(pkg_ver, cfg).lane, "digest")
+
+        deb_sec = self._email("mail.corp-demo.net/INBOX", "Debian security status of dns2.corp-demo.net", "Packages ok")
+        self.assertEqual(route_email(deb_sec, cfg).lane, "digest")
+
+    def test_retention_pruner_preserves_pinned_notes(self) -> None:
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory() as tmp:
+            alerts = Path(tmp) / "Mail Alerts"
+            old_dir = alerts / "2026-12-01"
+            old_pinned_dir = alerts / "2026-12-05"
+            recent_dir = alerts / "2026-12-20"
+            for d in (old_dir, old_pinned_dir, recent_dir):
+                d.mkdir(parents=True)
+
+            (old_dir / "old_alert.md").write_text("---\nstatus: unread\n---\n# Old\n", encoding="utf-8")
+            (old_pinned_dir / "unpinned.md").write_text("---\nstatus: unread\n---\n# Gone\n", encoding="utf-8")
+            (old_pinned_dir / "pinned.md").write_text("---\nstatus: pinned\n---\n# Keep me\n", encoding="utf-8")
+            (recent_dir / "fresh.md").write_text("---\nstatus: unread\n---\n# Fresh\n", encoding="utf-8")
+
+            ref_now = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+            stats = prune_old_alerts(alerts, retention_days=7, dry_run=False, today=ref_now)
+            self.assertEqual(stats["deleted_files"], 2)
+            self.assertEqual(stats["deleted_dirs"], 1)
+            self.assertEqual(stats["preserved_pinned"], 1)
+            self.assertFalse(old_dir.exists())
+            self.assertFalse((old_pinned_dir / "unpinned.md").exists())
+            self.assertTrue((old_pinned_dir / "pinned.md").exists())
+            self.assertTrue((recent_dir / "fresh.md").exists())
 
     def test_daily_digest_and_storm_hit_append(self) -> None:
         events = [

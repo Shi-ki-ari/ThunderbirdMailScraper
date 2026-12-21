@@ -5,7 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Sequence
 
 from mbox_tailer import ParsedEmail
 
@@ -15,24 +15,39 @@ HOSTNAME_LINE_RE = re.compile(r"^\s*HOSTNAME:\s*([A-Za-z0-9._-]+)", re.MULTILINE
 CRON_HOST_RE = re.compile(r"Cron\s*<[^>]*@([A-Za-z0-9._-]+)>", re.IGNORECASE)
 BRACKET_HOST_RE = re.compile(r"^\s*\[([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\]")
 LFD_HOST_RE = re.compile(r"\blfd\s+on\s+([A-Za-z0-9._-]+):", re.IGNORECASE)
+PAREN_HOST_RE = re.compile(r"\(([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\)")
+LEADING_HOST_RE = re.compile(r"^\s*([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\s+")
 IPV4_RE = re.compile(r"\b((?:\d{1,3}\.){3}\d{1,3})\b")
 
 PIPELINE_SUBJ_RE = re.compile(r"^\s*Pipeline\s+Outbound\s+PIPE-OUT-\d+\s*$", re.IGNORECASE)
 PIPELINE_OK_BODY_RE = re.compile(r"Verification\s+payload:\s*PIPE-OUT-\d+", re.IGNORECASE)
 
+APT_INVENTORY_RE = re.compile(r"(apt-show-versions|grep\s+-m5\s+-ao)", re.IGNORECASE)
+PKG_UPDATE_REPORT_RE = re.compile(
+    r"(pkg\s+version\s+-vl|Debian\s+security\s+status\s+of|/root/scripts/update\.sh|gw-update\s+report)",
+    re.IGNORECASE,
+)
+DAILY_RUN_RE = re.compile(r"\bdaily\s+(?:security\s+)?run\s+output\b", re.IGNORECASE)
+
+VZDUMP_SUBJ_RE = re.compile(r"^\s*vzdump\s+backup\s+status\b", re.IGNORECASE)
+VZDUMP_OK_RE = re.compile(r"backup\s+successful\b", re.IGNORECASE)
+VZDUMP_FAIL_RE = re.compile(r"backup\s+failed\b", re.IGNORECASE)
+
 BACKUP_SUBJ_RE = re.compile(
-    r"(rsshpt|rsshpd|rsshpmd|mongodump|mysqldump|gitlab_backup|sysbk|backup)",
+    r"(rsshpt|rsshpd|rsshpmd|mongodump|mysqldump|gitlab_backup|sysbk|\b(?:etcd|gitea|pgdump|neo4j|elastic)\s+backups?\b)",
     re.IGNORECASE,
 )
 BACKUP_OK_RE = re.compile(
     r"(TARDUMP\s+FINISHED|MONGODUMP\s+FINISHED|MYSQLDUMP\s+FINISHED|DUMP:\s+DUMP\s+IS\s+DONE|"
-    r"Backup\s+task\s+is\s+done|completed\s+successfully)",
+    r"Backup\s+task\s+is\s+done|Backup\s+\S+\s+is\s+done\.|completed\s+successfully|backup\s+successful|"
+    r"finished\s+successfully|snapshot\s+saved|dump\s+completed)",
     re.IGNORECASE,
 )
 BACKUP_FAIL_RE = re.compile(
-    r"(rsync\s+error|tar:\s+Exiting\s+with\s+failure|Permission\s+denied|No\s+space\s+left\s+on\s+device|"
-    r"Connection\s+(?:refused|timed\s+out|reset|closed)|Cannot\s+connect|mysqldump:\s+Got\s+error|"
-    r"mongodump.*failed|FATAL:|ERROR:|FAILED\b|exit\s+code\s+[1-9]|did\s+not\s+exit\s+cleanly)",
+    r"(No\s+route\s+to\s+host|rsync\s+error|tar:\s+Exiting\s+with\s+failure|Permission\s+denied|"
+    r"No\s+space\s+left\s+on\s+device|Connection\s+(?:refused|timed\s+out|reset|closed)|"
+    r"Cannot\s+connect|mysqldump:\s+Got\s+error|mongodump.*failed|FATAL:|ERROR:|FAILED\b|"
+    r"exit\s+code\s+[1-9]|did\s+not\s+exit\s+cleanly)",
     re.IGNORECASE,
 )
 BENIGN_WARNING_LINE_RE = re.compile(
@@ -49,21 +64,28 @@ SMART_FAIL_RE = re.compile(
 
 CPANEL_KNOWN_ROOT_RE = re.compile(r"Root\s+Login\s+from\s+a\s+Known\s+Network\s+IP\s+Address", re.IGNORECASE)
 CPANEL_ROOT_LOGIN_RE = re.compile(r"Root\s+Login", re.IGNORECASE)
+CPANEL_RECOVERED_RE = re.compile(r"\bRECOVERED\b", re.IGNORECASE)
+CPANEL_NOISY_APP_RE = re.compile(
+    r"(has\s+been\s+registered\s+with\s+AppConfig|WordPress\s+Updates\s+Digest)",
+    re.IGNORECASE,
+)
+CPANEL_FLAPPY_SVC_RE = re.compile(r"\bFAILED\b.*:\s*p0f\b", re.IGNORECASE)
+CPANEL_ADVISORY_RE = re.compile(
+    r"(Outdated\s+or\s+vulnerable\s+software|Site\s+vulnerabilities\s+found|"
+    r"Vulnerabilities\s+found\s+on\s+your\s+Server|Security\s+Advisor|"
+    r"Unsupported\s+PHP\s+Versions|DISKWARN\b|update\s+failure\s+in\s+upcp\s+script)",
+    re.IGNORECASE,
+)
+CPANEL_CRITICAL_RE = re.compile(
+    r"(DISKCRITICAL\b|\bFAILED\b.*:\s*(?!p0f\b)|service\s+failed|failed\s+to\s+restart|"
+    r"is\s+down|out\s+of\s+memory|filesystem.*(?:9[5-9]|100)%)",
+    re.IGNORECASE,
+)
+
 LFD_SSH_ROOT_RE = re.compile(r"SSH\s+login\s+alert\s+for\s+user\s+(\S+)\s+from\s+([0-9a-fA-F:.]+)", re.IGNORECASE)
 LFD_BLOCKED_RE = re.compile(r"\blfd\s+on\s+[A-Za-z0-9._-]+:\s*blocked\s+", re.IGNORECASE)
 LFD_SUSPICIOUS_RE = re.compile(r"Suspicious\s+File\s+Alert", re.IGNORECASE)
 BENIGN_SPAMASSASSIN_RE = re.compile(r"/tmp/\.spamassassin", re.IGNORECASE)
-
-CPANEL_FAILURE_RE = re.compile(
-    r"(update\s+failure|upcp\s+script|service\s+failed|failed\s+to\s+restart|is\s+down|"
-    r"out\s+of\s+memory|disk\s+(?:space\s+)?critical|filesystem.*(?:9\d|100)%)",
-    re.IGNORECASE,
-)
-CPANEL_ADVISORY_RE = re.compile(
-    r"(WordPress\s+Updates\s+Digest|Outdated\s+or\s+vulnerable\s+software|"
-    r"Site\s+vulnerabilities\s+found|Security\s+Advisor)",
-    re.IGNORECASE,
-)
 
 CRON_HARD_FAIL_RE = re.compile(
     r"(No\s+space\s+left\s+on\s+device|Read-only\s+file\s+system|Segmentation\s+fault|"
@@ -71,6 +93,7 @@ CRON_HARD_FAIL_RE = re.compile(
     re.IGNORECASE,
 )
 
+OPEN_PORTS_RE = re.compile(r"^\s*Open\s+Ports\s+Alert\s*$", re.IGNORECASE)
 PKW_DOWN_RE = re.compile(r"Is\s+Currently\s+Down", re.IGNORECASE)
 PKW_UP_RE = re.compile(r"Is\s+Now\s+Back\s+Up", re.IGNORECASE)
 SSL_ROUTINE_RE = re.compile(r"^\s*(?:Re:\s*|AW:\s*)?(?:SSL\s+issue\s+for\s+|SSL\s+renew\s+mismatch)", re.IGNORECASE)
@@ -79,7 +102,7 @@ SSL_ROUTINE_RE = re.compile(r"^\s*(?:Re:\s*|AW:\s*)?(?:SSL\s+issue\s+for\s+|SSL\
 @dataclass
 class RouteDecision:
     lane: str  # "drop" | "digest" | "immediate"
-    category: str  # pipeline | backups | disk_health | ssh_root_logins | firewall_blocks | cron_logs | hosting_advisories | security_notices | infra_alerts | general
+    category: str
     status: str  # "ok" | "info" | "warn" | "fail"
     host: str
     detail: str
@@ -94,7 +117,9 @@ def extract_host(email_obj: ParsedEmail) -> str:
         (HOSTNAME_LINE_RE, email_obj.body_text[:600]),
         (LFD_HOST_RE, email_obj.subject),
         (BRACKET_HOST_RE, email_obj.subject),
+        (PAREN_HOST_RE, email_obj.subject),
         (CRON_HOST_RE, email_obj.subject),
+        (LEADING_HOST_RE, email_obj.subject),
     ]:
         m = pat.search(text)
         if m:
@@ -102,7 +127,6 @@ def extract_host(email_obj: ParsedEmail) -> str:
     m_ip = IPV4_RE.search(email_obj.subject)
     if m_ip:
         return m_ip.group(1)
-    # Fallback to sender domain
     if "@" in email_obj.sender:
         dom = email_obj.sender.split("@", 1)[1].split()[0].strip(">()")
         if dom:
@@ -138,11 +162,36 @@ def _strip_benign_warning_lines(body: str) -> str:
 
 
 def _evaluate_backup_email(email_obj: ParsedEmail, host: str, storm_key: str) -> RouteDecision:
-    filtered_body = _strip_benign_warning_lines(email_obj.body_text)
+    subj = email_obj.subject
+    body = email_obj.body_text
+    filtered_body = _strip_benign_warning_lines(body)
+
+    # Fast-path for Proxmox / KVM vzdump reports
+    if VZDUMP_SUBJ_RE.search(subj):
+        if VZDUMP_FAIL_RE.search(subj) or BACKUP_FAIL_RE.search(filtered_body):
+            return RouteDecision(
+                lane="immediate",
+                category="backups",
+                status="fail",
+                host=host,
+                detail=f"vzdump backup failed on {host}",
+                storm_key=storm_key,
+                escalate_reason="vzdump backup failed",
+            )
+        if VZDUMP_OK_RE.search(subj):
+            return RouteDecision(
+                lane="digest",
+                category="backups",
+                status="ok",
+                host=host,
+                detail=f"vzdump backup OK on {host}",
+                storm_key=storm_key,
+            )
+
     has_fail = bool(BACKUP_FAIL_RE.search(filtered_body)) or bool(
-        re.search(r"\b(failed|error|fatal)\b", email_obj.subject, re.IGNORECASE)
+        re.search(r"\b(failed|error|fatal)\b", subj, re.IGNORECASE)
     )
-    has_ok = bool(BACKUP_OK_RE.search(email_obj.body_text))
+    has_ok = bool(BACKUP_OK_RE.search(body)) or bool(BACKUP_OK_RE.search(subj))
 
     if has_fail:
         m = BACKUP_FAIL_RE.search(filtered_body)
@@ -165,14 +214,23 @@ def _evaluate_backup_email(email_obj: ParsedEmail, host: str, storm_key: str) ->
             detail=f"Backup OK on {host}",
             storm_key=storm_key,
         )
-    # Neither explicit OK nor explicit fail: check if body has DONE lines (e.g., partial/truncated script)
-    if "DONE" in email_obj.body_text and len(email_obj.body_text.strip()) > 0:
+    if "DONE" in body and len(body.strip()) > 0:
         return RouteDecision(
             lane="digest",
             category="backups",
             status="warn",
             host=host,
             detail=f"Backup finished without explicit FINISHED marker on {host}",
+            storm_key=storm_key,
+        )
+    # Short clean backup summary notifications (e.g., etcd/gitea/pgdump/neo4j backups) with no error keywords
+    if re.search(r"\b(?:etcd|gitea|pgdump|neo4j|elastic)\s+backups?\b", subj, re.IGNORECASE) and body.strip():
+        return RouteDecision(
+            lane="digest",
+            category="backups",
+            status="ok",
+            host=host,
+            detail=f"Backup OK on {host} ({subj[:50]})",
             storm_key=storm_key,
         )
     return RouteDecision(
@@ -219,7 +277,17 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
             escalate_reason="Non-standard or failed Pipeline check email",
         )
 
-    # 2. Drop rules (OTRS/tickets, k8s/Alertmanager if configured, pure-noise regexes)
+    # 2. Cross-folder noise drops (apt inventory cron, tickets, k8s/Alertmanager, configured regexes)
+    if APT_INVENTORY_RE.search(subj):
+        return RouteDecision(
+            lane="drop",
+            category="dropped",
+            status="info",
+            host=host,
+            detail="Dropped apt inventory cron",
+            storm_key=storm_key,
+        )
+
     drop_regexes = list(cfg.get("drop_subject_regex", [])) + list(routing.get("drop_subject_regex", []))
     for pat in drop_regexes:
         if re.search(pat, subj, re.IGNORECASE):
@@ -257,14 +325,17 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
             escalate_reason=f"Arrived in always-immediate folder '{email_obj.folder_basename}'",
         )
 
-    # 4. Backups (Backups/* folders OR backup scripts landing in UNSORTED EMAILS)
+    # 4. Cross-folder Backups (vzdump, Backups/*, rsshpt/rsshpd/rsshpmd, etcd/gitea/pgdump/neo4j backups)
     backup_folders = {f.lower() for f in routing.get("backup_folders", ["other backups", "cron-dumps"])}
-    if folder_base in backup_folders or ("backups/" in folder_label_lower) or (
-        folder_base == "unsorted emails" and BACKUP_SUBJ_RE.search(subj)
+    if (
+        folder_base in backup_folders
+        or ("backups/" in folder_label_lower)
+        or VZDUMP_SUBJ_RE.search(subj)
+        or BACKUP_SUBJ_RE.search(subj)
     ):
         return _evaluate_backup_email(email_obj, host, storm_key)
 
-    # 5. Disk SMART checks (Cron/diskstatus)
+    # 5. Cross-folder Disk SMART checks (Cron/diskstatus)
     if folder_base == "diskstatus" or "diskstatus" in subj.lower():
         if SMART_FAIL_RE.search(body) or not SMART_PASSED_RE.search(body):
             return RouteDecision(
@@ -285,7 +356,30 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
             storm_key=storm_key,
         )
 
-    # 6. SSH / Root Logins & LFD Security Alerts
+    # 6. Cross-folder FreeBSD daily run / package update reports / routine UNSORTED crons
+    if DAILY_RUN_RE.search(subj) or PKG_UPDATE_REPORT_RE.search(subj) or (
+        folder_base == "unsorted emails" and subj.lower().startswith("cron <")
+    ):
+        if CRON_HARD_FAIL_RE.search(body[:2000]):
+            return RouteDecision(
+                lane="immediate",
+                category="cron_logs",
+                status="fail",
+                host=host,
+                detail=f"Hard error in cron/daily output on {host}",
+                storm_key=storm_key,
+                escalate_reason="Hard system failure in cron/daily output",
+            )
+        return RouteDecision(
+            lane="digest",
+            category="cron_logs",
+            status="ok",
+            host=host,
+            detail=f"Routine cron/update report ({host})",
+            storm_key=storm_key,
+        )
+
+    # 7. SSH / Root Logins & LFD Security Alerts
     known_ssh_ips = routing.get("known_ssh_ips", [])
     m_lfd_ssh = LFD_SSH_ROOT_RE.search(subj)
     if m_lfd_ssh:
@@ -362,17 +456,34 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
             escalate_reason="LFD suspicious file alert (non-SpamAssassin)",
         )
 
-    # 7. cPanel Service Failures vs Advisories
+    # 8. cPanel Service Failures vs Recoveries / Advisories / Noisy AppConfig
     if folder_base == "cpanel":
-        if CPANEL_FAILURE_RE.search(subj) or CPANEL_FAILURE_RE.search(body[:800]):
+        if CPANEL_NOISY_APP_RE.search(subj):
             return RouteDecision(
-                lane="immediate",
-                category="infra_alerts",
-                status="fail",
+                lane="drop",
+                category="dropped",
+                status="info",
                 host=host,
-                detail=f"cPanel failure on {host}: {subj[:80]}",
+                detail=f"Dropped routine cPanel notice: {subj[:60]}",
                 storm_key=storm_key,
-                escalate_reason="cPanel update/service failure",
+            )
+        if CPANEL_RECOVERED_RE.search(subj):
+            return RouteDecision(
+                lane="digest",
+                category="infra_alerts",
+                status="ok",
+                host=host,
+                detail=f"cPanel recovered on {host}: {subj[:80]}",
+                storm_key=storm_key,
+            )
+        if CPANEL_FLAPPY_SVC_RE.search(subj):
+            return RouteDecision(
+                lane="digest",
+                category="infra_alerts",
+                status="warn",
+                host=host,
+                detail=f"cPanel p0f flap on {host}",
+                storm_key=storm_key,
             )
         if CPANEL_ADVISORY_RE.search(subj):
             return RouteDecision(
@@ -383,8 +494,26 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
                 detail=f"{host}: {subj[:80]}",
                 storm_key=storm_key,
             )
+        if CPANEL_CRITICAL_RE.search(subj) or CPANEL_CRITICAL_RE.search(body[:800]):
+            return RouteDecision(
+                lane="immediate",
+                category="infra_alerts",
+                status="fail",
+                host=host,
+                detail=f"cPanel critical failure on {host}: {subj[:80]}",
+                storm_key=storm_key,
+                escalate_reason="cPanel service/disk critical failure",
+            )
+        return RouteDecision(
+            lane="digest",
+            category="hosting_advisories",
+            status="info",
+            host=host,
+            detail=f"cPanel notice on {host}: {subj[:80]}",
+            storm_key=storm_key,
+        )
 
-    # 8. LogCheck (Security Events -> Immediate; System Events -> Digest)
+    # 9. LogCheck (Security Events -> Immediate; System Events -> Digest)
     if folder_base == "logcheck":
         if "security events" in subj.lower():
             return RouteDecision(
@@ -405,7 +534,7 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
             storm_key=storm_key,
         )
 
-    # 9. Routine Log & Cron Folders (Digest unless hard failure)
+    # 10. Routine Log & Cron Folders (Digest unless hard failure)
     routine_log_folders = {
         f.lower()
         for f in routing.get(
@@ -444,7 +573,18 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
             storm_key=storm_key,
         )
 
-    # 10. Uptime Up/Down monitoring folders
+    # 11. Daily Open Ports scan -> Digest warning
+    if OPEN_PORTS_RE.match(subj):
+        return RouteDecision(
+            lane="digest",
+            category="security_notices",
+            status="warn",
+            host=host,
+            detail="Daily Open Ports Alert report",
+            storm_key=storm_key,
+        )
+
+    # 12. Uptime Up/Down monitoring folders
     uptime_folders = {f.lower() for f in routing.get("uptime_monitor_folders", ["uptimemonitor"])}
     if folder_base in uptime_folders:
         if PKW_UP_RE.search(subj):
@@ -467,7 +607,7 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
                 escalate_reason="Site down monitoring alert",
             )
 
-    # 11. Routine client SSL issues -> Digest (keep critical/expiration SSL alerts in Lane 3)
+    # 13. Routine client SSL issues -> Digest (keep critical/expiration SSL alerts in Lane 3)
     if folder_base == "ssl" and SSL_ROUTINE_RE.search(subj):
         return RouteDecision(
             lane="digest",
@@ -478,7 +618,7 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
             storm_key=storm_key,
         )
 
-    # 12. Low-priority ALERTS -> Digest
+    # 14. Low-priority ALERTS -> Digest
     if folder_base == "alerts" and "[low priority]" in subj.lower():
         return RouteDecision(
             lane="digest",
@@ -489,7 +629,7 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
             storm_key=storm_key,
         )
 
-    # 13. Everything else (non-ticket INBOX, non-k8s ALERTS, critical SSL, Shifts, etc.) -> Immediate LLM triage
+    # 15. Everything else (non-ticket INBOX, non-k8s ALERTS, critical SSL, Shifts, etc.) -> Immediate LLM triage
     return RouteDecision(
         lane="immediate",
         category="infra_alerts" if folder_base in ("alerts", "ssl") else "general",

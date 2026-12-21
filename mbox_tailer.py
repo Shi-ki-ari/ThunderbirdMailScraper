@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 FROM_LINE_RE = re.compile(rb"(?:^|\r?\n)From [^\r\n]*\r?\n")
 REPLY_HEADER_RE = re.compile(
@@ -537,6 +537,21 @@ class StateDB:
             (storm_key, note_path, now_ts, now_ts, now_ts),
         )
         self.conn.commit()
+
+    def prune_old_records(self, digest_keep_days: int = 14, seen_keep_days: int = 30) -> Dict[str, int]:
+        """Keep state.db compact by removing old digest_events, seen_messages, and storm_cache rows."""
+        now = datetime.now().astimezone()
+        from datetime import timedelta
+
+        digest_cutoff = (now - timedelta(days=digest_keep_days)).strftime("%Y-%m-%d")
+        seen_cutoff = (now - timedelta(days=seen_keep_days)).isoformat(timespec="seconds")
+        storm_cutoff = (now - timedelta(days=max(7, digest_keep_days))).timestamp()
+
+        c1 = self.conn.execute("DELETE FROM digest_events WHERE day < ?", (digest_cutoff,)).rowcount
+        c2 = self.conn.execute("DELETE FROM seen_messages WHERE first_seen_at < ?", (seen_cutoff,)).rowcount
+        c3 = self.conn.execute("DELETE FROM storm_cache WHERE last_seen_ts < ?", (storm_cutoff,)).rowcount
+        self.conn.commit()
+        return {"digest_events": c1, "seen_messages": c2, "storm_cache": c3}
 
 
 def bootstrap_offsets(folders: List[Tuple[Path, str]], state: StateDB) -> int:

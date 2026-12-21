@@ -32,6 +32,7 @@
     "^\\s*(out of office|automatic reply|auto-reply)",
     "\\[Ticket#\\d+\\]",
     "OOM2? killed a pod",
+    "NginxIngressConfigError",
     "\\(k8s-[a-z0-9_-]+:"
   ],
   "routing": {
@@ -75,7 +76,8 @@
   },
   "obsidian": {
     "vault_name": "MyVault",
-    "alerts_dir": "/home/<USER>/Documents/MyVault/Mail Alerts"
+    "alerts_dir": "/home/<USER>/Documents/MyVault/Mail Alerts",
+    "retention_days": 7
   },
   "state_dir": "/home/<USER>/.local/state/tb-watcher",
   "notify_min_severity": "important",
