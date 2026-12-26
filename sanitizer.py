@@ -8,6 +8,7 @@ the LLM, then stitches real values back locally into the final Obsidian report a
 
 from __future__ import annotations
 
+import email.utils
 import ipaddress
 import re
 from dataclasses import dataclass, field
@@ -231,12 +232,54 @@ URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+", re.IGNORECASE)
 
 EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\b")
 
+DOTLESS_DAEMON_EMAIL_RE = re.compile(
+    r"\b(" + "|".join(sorted(re.escape(p) for p in DAEMON_LOCAL_PARTS)) + r")@([A-Za-z][A-Za-z0-9_-]{1,62})\b(?!\.)",
+    re.IGNORECASE,
+)
+
+GENERIC_DISPLAY_NAMES = {
+    "support",
+    "admin",
+    "administrator",
+    "alerts",
+    "alert",
+    "monitor",
+    "monitoring",
+    "cron daemon",
+    "cron",
+    "root",
+    "system",
+    "security",
+    "backup",
+    "backups",
+    "no-reply",
+    "noreply",
+    "postmaster",
+    "mailer-daemon",
+    "mail delivery system",
+    "logcheck",
+    "logcheck system account",
+    "cpanel",
+    "otrs",
+    "zammad",
+    "noc",
+    "info",
+    "billing",
+    "sales",
+    "team",
+    "it",
+    "helpdesk",
+    "service",
+    "notifications",
+    "notification",
+}
+
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
 IPV6_RE = re.compile(r"(?<![A-Za-z0-9:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![A-Za-z0-9:])")
 
 FQDN_RE = re.compile(
-    r"(?<![A-Za-z0-9_@/-])\b((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24})\b(?![A-Za-z0-9_-])"
+    r"(?<![A-Za-z0-9_@-])\b((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24})\b(?![A-Za-z0-9_-])"
 )
 
 TICKET_RE = re.compile(
@@ -357,19 +400,7 @@ class TokenVault:
             return ""
         s = scrub_secrets_only(text)
 
-        # 1. Custom dictionary terms (longest first)
-        for cat, term in self.custom_terms:
-            esc = re.escape(term)
-            if term[0].isalnum() and term[-1].isalnum():
-                pat = re.compile(rf"\b{esc}\b", re.IGNORECASE)
-            else:
-                pat = re.compile(esc, re.IGNORECASE)
-            s = self._apply_outside_tokens(
-                s,
-                lambda seg, p=pat, c=cat: p.sub(lambda m: self.register(c, m.group(0)), seg),
-            )
-
-        # 2. Full URLs
+        # 1. Full URLs
         def _sub_url(m: re.Match[str]) -> str:
             raw = m.group(0)
             trimmed = raw.rstrip(".,;:")
@@ -378,7 +409,7 @@ class TokenVault:
 
         s = self._apply_outside_tokens(s, lambda seg: URL_RE.sub(_sub_url, seg))
 
-        # 3. Email addresses (preserve generic daemon local-part roles)
+        # 2. Email addresses (preserve generic daemon local-part roles)
         def _sub_email(m: re.Match[str]) -> str:
             local_part, domain = m.group(1), m.group(2)
             if local_part.lower() in DAEMON_LOCAL_PARTS:
@@ -389,7 +420,15 @@ class TokenVault:
 
         s = self._apply_outside_tokens(s, lambda seg: EMAIL_RE.sub(_sub_email, seg))
 
-        # 4. IPv4 addresses
+        # 2b. Dotless local daemon addresses (e.g. root@shorthost)
+        def _sub_dotless_daemon(m: re.Match[str]) -> str:
+            local_part, host = m.group(1), m.group(2)
+            host_tok = self.register("HOST", host)
+            return f"{local_part.lower()}@{host_tok}"
+
+        s = self._apply_outside_tokens(s, lambda seg: DOTLESS_DAEMON_EMAIL_RE.sub(_sub_dotless_daemon, seg))
+
+        # 3. IPv4 addresses
         def _sub_ipv4(m: re.Match[str]) -> str:
             raw = m.group(0)
             try:
@@ -401,7 +440,7 @@ class TokenVault:
 
         s = self._apply_outside_tokens(s, lambda seg: IPV4_RE.sub(_sub_ipv4, seg))
 
-        # 5. IPv6 addresses
+        # 4. IPv6 addresses
         def _sub_ipv6(m: re.Match[str]) -> str:
             raw = m.group(0)
             if raw.count(":") < 2:
@@ -418,7 +457,7 @@ class TokenVault:
 
         s = self._apply_outside_tokens(s, lambda seg: IPV6_RE.sub(_sub_ipv6, seg))
 
-        # 6. FQDNs / hostnames / domains (with technical extension allowlist)
+        # 5. FQDNs / hostnames / domains (with technical extension allowlist)
         def _sub_fqdn(m: re.Match[str]) -> str:
             raw = m.group(1)
             labels = raw.split(".")
@@ -433,13 +472,13 @@ class TokenVault:
 
         s = self._apply_outside_tokens(s, lambda seg: FQDN_RE.sub(_sub_fqdn, seg))
 
-        # 7. Ticket / incident IDs
+        # 6. Ticket / incident IDs
         s = self._apply_outside_tokens(
             s,
             lambda seg: TICKET_RE.sub(lambda m: self.register("TICKET", m.group(0)), seg),
         )
 
-        # 8. Unix home paths (/home/<user>)
+        # 7. Unix home paths (/home/<user>)
         s = self._apply_outside_tokens(
             s,
             lambda seg: UNIX_HOME_RE.sub(
@@ -447,7 +486,50 @@ class TokenVault:
             ),
         )
 
+        # 8. Custom dictionary terms & dynamic sender names LAST so they never split URLs/emails/FQDNs
+        for cat, term in self.custom_terms:
+            esc = re.escape(term)
+            if term[0].isalnum() and term[-1].isalnum():
+                pat = re.compile(rf"\b{esc}\b", re.IGNORECASE)
+            else:
+                pat = re.compile(esc, re.IGNORECASE)
+            s = self._apply_outside_tokens(
+                s,
+                lambda seg, p=pat, c=cat: p.sub(lambda m: self.register(c, m.group(0)), seg),
+            )
+
         return s
+
+    def sanitize_sender(self, sender_header: str) -> str:
+        """Sanitize a From header, stripping human display names and dynamically registering them."""
+        if not sender_header:
+            return ""
+        display_name, addr = email.utils.parseaddr(sender_header)
+        display_clean = re.sub(r"\s+", " ", display_name).strip(" \"'<>()")
+        addr_clean = addr.strip()
+
+        if addr_clean and "@" in addr_clean:
+            local_part = addr_clean.split("@", 1)[0].lower()
+            is_daemon = local_part in DAEMON_LOCAL_PARTS or display_clean.lower() in GENERIC_DISPLAY_NAMES
+            sanitized_addr = self.sanitize(addr_clean)
+            if is_daemon:
+                if display_clean and display_clean.lower() in GENERIC_DISPLAY_NAMES:
+                    return f"{display_clean} <{sanitized_addr}>"
+                return sanitized_addr
+            # Human sender: drop display name from From and add to dynamic custom_terms
+            # so occurrences of their name in subject/body are scrubbed & stitched too.
+            if len(display_clean) >= 4 and display_clean.lower() not in GENERIC_DISPLAY_NAMES:
+                already = any(t.lower() == display_clean.lower() for _, t in self.custom_terms)
+                if not already:
+                    self.custom_terms = sorted(
+                        [*self.custom_terms, ("PERSON", display_clean)],
+                        key=lambda item: len(item[1]),
+                        reverse=True,
+                    )
+                self.register("PERSON", display_clean)
+            return sanitized_addr
+
+        return self.sanitize(sender_header)
 
     def rehydrate(self, text: str) -> str:
         """Stitch real values back locally; hard-redacted secrets stay <<REDACTED_SECRET>>."""

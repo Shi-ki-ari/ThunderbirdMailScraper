@@ -23,11 +23,20 @@ PIPELINE_SUBJ_RE = re.compile(r"^\s*Pipeline\s+Outbound\s+PIPE-OUT-\d+\s*$", re.
 PIPELINE_OK_BODY_RE = re.compile(r"Verification\s+payload:\s*PIPE-OUT-\d+", re.IGNORECASE)
 
 APT_INVENTORY_RE = re.compile(r"(apt-show-versions|grep\s+-m5\s+-ao)", re.IGNORECASE)
+CROSS_FOLDER_NOISE_RE = re.compile(
+    r"(\[INFO\]\s+www\s+redirects\s+create\b|\[STATIC\s+WEB\]\s+created\b)",
+    re.IGNORECASE,
+)
 PKG_UPDATE_REPORT_RE = re.compile(
     r"(pkg\s+version\s+-vl|Debian\s+security\s+status\s+of|/root/scripts/update\.sh|gw-update\s+report)",
     re.IGNORECASE,
 )
 DAILY_RUN_RE = re.compile(r"\bdaily\s+(?:security\s+)?run\s+output\b", re.IGNORECASE)
+LOGWATCH_SUBJ_RE = re.compile(r"^\s*Logwatch\s+for\s+", re.IGNORECASE)
+LOGCHECK_SYSTEM_RE = re.compile(r"\bSystem\s+Events\s*$", re.IGNORECASE)
+LOGCHECK_SECURITY_RE = re.compile(r"\bSecurity\s+Events\s*$", re.IGNORECASE)
+CPHULK_SUBJ_RE = re.compile(r"\bcPHulk\b", re.IGNORECASE)
+BFD_RECOVERED_RE = re.compile(r"\bBFD\b.*\b(?:recovered|up|resolved)\b", re.IGNORECASE)
 
 VZDUMP_SUBJ_RE = re.compile(r"^\s*vzdump\s+backup\s+status\b", re.IGNORECASE)
 VZDUMP_OK_RE = re.compile(r"backup\s+successful\b", re.IGNORECASE)
@@ -85,6 +94,7 @@ CPANEL_CRITICAL_RE = re.compile(
 LFD_SSH_ROOT_RE = re.compile(r"SSH\s+login\s+alert\s+for\s+user\s+(\S+)\s+from\s+([0-9a-fA-F:.]+)", re.IGNORECASE)
 LFD_BLOCKED_RE = re.compile(r"\blfd\s+on\s+[A-Za-z0-9._-]+:\s*blocked\s+", re.IGNORECASE)
 LFD_SUSPICIOUS_RE = re.compile(r"Suspicious\s+File\s+Alert", re.IGNORECASE)
+LFD_SUSPICIOUS_PROC_RE = re.compile(r"Suspicious\s+process\s+running\s+under\s+user\s+([A-Za-z0-9._-]+)", re.IGNORECASE)
 BENIGN_SPAMASSASSIN_RE = re.compile(r"/tmp/\.spamassassin", re.IGNORECASE)
 
 CRON_HARD_FAIL_RE = re.compile(
@@ -277,14 +287,14 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
             escalate_reason="Non-standard or failed Pipeline check email",
         )
 
-    # 2. Cross-folder noise drops (apt inventory cron, tickets, k8s/Alertmanager, configured regexes)
-    if APT_INVENTORY_RE.search(subj):
+    # 2. Cross-folder noise drops (apt inventory cron, redirects/staticweb race, tickets, k8s/Alertmanager)
+    if APT_INVENTORY_RE.search(subj) or CROSS_FOLDER_NOISE_RE.search(subj):
         return RouteDecision(
             lane="drop",
             category="dropped",
             status="info",
             host=host,
-            detail="Dropped apt inventory cron",
+            detail="Dropped routine cross-folder noise",
             storm_key=storm_key,
         )
 
@@ -356,7 +366,38 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
             storm_key=storm_key,
         )
 
-    # 6. Cross-folder FreeBSD daily run / package update reports / routine UNSORTED crons
+    # 6. Cross-folder FreeBSD daily run / Logwatch / Logcheck / package update reports / routine UNSORTED crons
+    if LOGWATCH_SUBJ_RE.search(subj):
+        return RouteDecision(
+            lane="digest",
+            category="cron_logs",
+            status="ok",
+            host=host,
+            detail=f"Logwatch report ({host})",
+            storm_key=storm_key,
+        )
+
+    if LOGCHECK_SYSTEM_RE.search(subj) and ("logcheck" in email_obj.sender.lower() or "logcheck" in body[:400].lower()):
+        return RouteDecision(
+            lane="digest",
+            category="cron_logs",
+            status="ok",
+            host=host,
+            detail=f"LogCheck System Events on {host}",
+            storm_key=storm_key,
+        )
+
+    if LOGCHECK_SECURITY_RE.search(subj) and ("logcheck" in email_obj.sender.lower() or "logcheck" in body[:400].lower()):
+        return RouteDecision(
+            lane="immediate",
+            category="security_notices",
+            status="fail",
+            host=host,
+            detail=f"LogCheck Security Events on {host}",
+            storm_key=storm_key,
+            escalate_reason="LogCheck Security Events alert",
+        )
+
     if DAILY_RUN_RE.search(subj) or PKG_UPDATE_REPORT_RE.search(subj) or (
         folder_base == "unsorted emails" and subj.lower().startswith("cron <")
     ):
@@ -415,26 +456,62 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
             storm_key=storm_key,
         )
 
-    if CPANEL_ROOT_LOGIN_RE.search(subj) and folder_base == "cpanel":
+    if CPANEL_ROOT_LOGIN_RE.search(subj) and (
+        folder_base == "cpanel"
+        or "whm" in subj.lower()
+        or "cpanel" in email_obj.sender.lower()
+        or "lfd" in subj.lower()
+        or "root login" in subj.lower()
+    ):
+        m_ip = IPV4_RE.search(subj) or IPV4_RE.search(body[:800])
+        if m_ip and is_private_or_known_ip(m_ip.group(1), known_ssh_ips):
+            return RouteDecision(
+                lane="digest",
+                category="ssh_root_logins",
+                status="ok",
+                host=host,
+                detail=f"Safe-IP root login on {host} from {m_ip.group(1)}",
+                storm_key=storm_key,
+            )
         return RouteDecision(
             lane="immediate",
             category="ssh_root_logins",
             status="fail",
             host=host,
-            detail=f"Unrecognized cPanel root login on {host}: {subj[:80]}",
+            detail=f"Unrecognized root login on {host}: {subj[:80]}",
             storm_key=storm_key,
-            escalate_reason="cPanel root login from unknown/unrecognized IP",
+            escalate_reason="Root login from unknown/unrecognized IP",
         )
 
-    if LFD_BLOCKED_RE.search(subj):
+    if LFD_BLOCKED_RE.search(subj) or CPHULK_SUBJ_RE.search(subj):
         return RouteDecision(
             lane="digest",
             category="firewall_blocks",
             status="info",
             host=host,
-            detail=f"LFD blocked IP on {host}",
+            detail=f"Firewall/cPHulk block on {host}",
             storm_key=storm_key,
         )
+
+    m_lfd_proc = LFD_SUSPICIOUS_PROC_RE.search(subj)
+    if m_lfd_proc:
+        proc_user = m_lfd_proc.group(1).lower()
+        benign_users = {
+            u.lower()
+            for u in routing.get(
+                "benign_lfd_process_users",
+                ["wazuh", "node_exporter", "prometheus", "promtail", "netdata"],
+            )
+        }
+        if proc_user in benign_users:
+            return RouteDecision(
+                lane="digest",
+                category="security_notices",
+                status="info",
+                host=host,
+                detail=f"Benign LFD monitoring process ({proc_user}) on {host}",
+                storm_key=storm_key,
+            )
 
     if LFD_SUSPICIOUS_RE.search(subj):
         if BENIGN_SPAMASSASSIN_RE.search(body):
@@ -618,7 +695,17 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
             storm_key=storm_key,
         )
 
-    # 14. Low-priority ALERTS -> Digest
+    # 14. [RESOLVED] alerts & low-priority ALERTS & recovered BFD flaps -> Digest
+    if "[resolved]" in subj.lower() or BFD_RECOVERED_RE.search(subj):
+        return RouteDecision(
+            lane="digest",
+            category="infra_alerts",
+            status="ok",
+            host=host,
+            detail=f"Resolved: {subj[:80]}",
+            storm_key=storm_key,
+        )
+
     if folder_base == "alerts" and "[low priority]" in subj.lower():
         return RouteDecision(
             lane="digest",

@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Simple rotating-shift toggle for tb-watcher.
+# Usage:
+#   tb-shift on      # Skip days-off backlog (--bootstrap) & start 15-min watcher + 20:00 digest
+#   tb-shift off     # Stop & disable both timers cleanly for days off
+#   tb-shift status  # Show timer status, today's LLM calls vs daily cap, and digest count
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
+STATE_DB="${HOME}/.local/state/tb-watcher/state.db"
+
+cmd="${1:-status}"
+
+usage() {
+  echo "Usage: tb-shift {on|off|status}" >&2
+  exit 2
+}
+
+shift_on() {
+  mkdir -p "${SYSTEMD_USER_DIR}"
+  echo "Fast-forwarding Thunderbird offsets to now (ignoring any days-off backlog)..."
+  python3 "${SCRIPT_DIR}/tb_watcher.py" --bootstrap
+
+  ln -sf "${SCRIPT_DIR}/systemd/tb-watcher.service" "${SYSTEMD_USER_DIR}/tb-watcher.service"
+  ln -sf "${SCRIPT_DIR}/systemd/tb-watcher.timer" "${SYSTEMD_USER_DIR}/tb-watcher.timer"
+  ln -sf "${SCRIPT_DIR}/systemd/tb-watcher-digest.service" "${SYSTEMD_USER_DIR}/tb-watcher-digest.service"
+  ln -sf "${SCRIPT_DIR}/systemd/tb-watcher-digest.timer" "${SYSTEMD_USER_DIR}/tb-watcher-digest.timer"
+
+  systemctl --user daemon-reload
+  systemctl --user enable --now tb-watcher.timer tb-watcher-digest.timer
+  echo "ON SHIFT: tb-watcher is active (15-min polling + 20:00 daily digest)."
+  systemctl --user list-timers 'tb-watcher*' --no-pager
+}
+
+shift_off() {
+  systemctl --user disable --now tb-watcher.timer tb-watcher-digest.timer 2>/dev/null || true
+  systemctl --user stop tb-watcher.service tb-watcher-digest.service 2>/dev/null || true
+  systemctl --user reset-failed tb-watcher.timer tb-watcher-digest.timer tb-watcher.service tb-watcher-digest.service 2>/dev/null || true
+  echo "OFF SHIFT: tb-watcher timers stopped and disabled (zero background usage)."
+}
+
+shift_status() {
+  local w_active d_active
+  w_active="$(systemctl --user is-active tb-watcher.timer 2>/dev/null || true)"
+  d_active="$(systemctl --user is-active tb-watcher-digest.timer 2>/dev/null || true)"
+  if [[ "${w_active}" == "active" ]]; then
+    echo "Shift state: ON (watcher=${w_active}, digest=${d_active:-inactive})"
+  else
+    echo "Shift state: OFF (watcher=${w_active:-inactive}, digest=${d_active:-inactive})"
+  fi
+
+  if [[ -f "${STATE_DB}" ]]; then
+    python3 - "${STATE_DB}" "${SCRIPT_DIR}/config.json" <<'PY'
+import json, sqlite3, sys
+from datetime import datetime
+from pathlib import Path
+
+db_path, cfg_path = Path(sys.argv[1]), Path(sys.argv[2])
+today = datetime.now().astimezone().strftime("%Y-%m-%d")
+cap = 15
+if cfg_path.is_file():
+    cap = int(json.loads(cfg_path.read_text()).get("limits", {}).get("max_llm_calls_per_day", 15))
+conn = sqlite3.connect(str(db_path))
+try:
+    try:
+        row = conn.execute("SELECT call_count FROM llm_usage WHERE day = ?", (today,)).fetchone()
+        calls = int(row[0]) if row else 0
+    except sqlite3.OperationalError:
+        calls = 0
+    try:
+        ev = conn.execute("SELECT count(*) FROM digest_events WHERE day = ?", (today,)).fetchone()
+        ev_cnt = int(ev[0]) if ev else 0
+    except sqlite3.OperationalError:
+        ev_cnt = 0
+    print(f"Today ({today}): agy calls = {calls}/{cap} | digest events = {ev_cnt}")
+finally:
+    conn.close()
+PY
+  fi
+  systemctl --user list-timers 'tb-watcher*' --no-pager 2>/dev/null || true
+}
+
+case "${cmd}" in
+  on) shift_on ;;
+  off) shift_off ;;
+  status) shift_status ;;
+  *) usage ;;
+esac

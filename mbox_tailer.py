@@ -376,6 +376,10 @@ class StateDB:
                 last_seen_ts REAL NOT NULL,
                 last_notified_ts REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS llm_usage (
+                day TEXT PRIMARY KEY,
+                call_count INTEGER NOT NULL DEFAULT 0
+            );
             """
         )
         self.conn.commit()
@@ -537,6 +541,26 @@ class StateDB:
             (storm_key, note_path, now_ts, now_ts, now_ts),
         )
         self.conn.commit()
+
+    def get_llm_calls_today(self, day: str) -> int:
+        row = self.conn.execute(
+            "SELECT call_count FROM llm_usage WHERE day = ?",
+            (day,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def increment_llm_calls(self, day: str, delta: int = 1) -> int:
+        self.conn.execute(
+            """
+            INSERT INTO llm_usage (day, call_count)
+            VALUES (?, ?)
+            ON CONFLICT(day) DO UPDATE SET
+                call_count = llm_usage.call_count + excluded.call_count
+            """,
+            (day, delta),
+        )
+        self.conn.commit()
+        return self.get_llm_calls_today(day)
 
     def prune_old_records(self, digest_keep_days: int = 14, seen_keep_days: int = 30) -> Dict[str, int]:
         """Keep state.db compact by removing old digest_events, seen_messages, and storm_cache rows."""

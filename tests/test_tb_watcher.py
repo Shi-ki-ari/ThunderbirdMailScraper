@@ -130,6 +130,60 @@ class TestSanitizerAndStitcher(unittest.TestCase):
             entries = load_redact_dictionary(p)
             self.assertEqual(entries, [("CORP", "Alpha Corp"), ("TERM", "Beta")])
 
+    def test_sender_display_name_dotless_daemon_and_folder_sanitization(self) -> None:
+        import tb_watcher
+        from router import RouteDecision
+
+        em = ParsedEmail(
+            msg_key="mid:<leak-check@test>",
+            message_id="<leak-check@test>",
+            folder_label="mail.corp-demo.net/Backups/Other Backups",
+            folder_basename="Other Backups",
+            mbox_path="/tmp/mbox",
+            sender="Jane Example <jane.example@acme-client.org>",
+            to="ops@corp-demo.net",
+            subject="Cron <root@shortbox> issue reported by Jane Example",
+            date_raw="Mon, 21 Dec 2026 16:00:00 +0200",
+            date_iso="2026-12-21T16:00:00+02:00",
+            body_text="Hi, Jane Example here. Please check root@shortbox right away.",
+        )
+        route = RouteDecision(
+            lane="immediate",
+            category="ssh_root_logins",
+            status="fail",
+            host="shortbox",
+            detail="detail",
+            storm_key="k",
+            escalate_reason="SSH login for root from external IP 93.184.216.34",
+        )
+        payload, vault = tb_watcher.prepare_sanitized_item(0, em, route, [], 4000)
+
+        # Folder account prefix stripped; no corp domain leaked
+        self.assertEqual(payload["folder"], "Backups/Other Backups")
+        self.assertNotIn("corp-demo.net", payload["folder"])
+        # Human display name stripped from From AND dynamically masked in subject/body
+        self.assertEqual(payload["from"], "<<EMAIL_1>>")
+        self.assertNotIn("Jane Example", payload["from"])
+        self.assertNotIn("Jane Example", payload["subject"])
+        self.assertNotIn("Jane Example", payload["body"])
+        # Dotless daemon host scrubbed
+        self.assertNotIn("root@shortbox", payload["subject"])
+        self.assertNotIn("root@shortbox", payload["body"])
+        self.assertIn("root@<<HOST_1>>", payload["subject"])
+        # escalate_reason IP scrubbed
+        self.assertNotIn("93.184.216.34", payload["escalate_reason"])
+        self.assertIn("<<PUB_IP_1>>", payload["escalate_reason"])
+        # Round-trip stitching restores everything cleanly
+        self.assertIn("Jane Example", vault.rehydrate(payload["body"]))
+        self.assertIn("root@shortbox", vault.rehydrate(payload["subject"]))
+
+        # Generic daemon display name still keeps technical role safely
+        v2 = TokenVault()
+        self.assertEqual(
+            v2.sanitize_sender("Cron Daemon <root@bak01.corp-demo.net>"),
+            "Cron Daemon <root@<<HOST_1>>>",
+        )
+
 
 class TestMboxTailer(unittest.TestCase):
     def _make_mbox_entry(
@@ -418,6 +472,22 @@ class TestRouterDigestAndStorm(unittest.TestCase):
         self.assertEqual(r_ext.lane, "immediate")
         self.assertEqual(r_ext.status, "fail")
 
+        # Explicitly allowlisted safe public IP in known_ssh_ips stays in digest for both lfd & cpanel
+        cfg_safe = self._cfg()
+        cfg_safe["routing"]["known_ssh_ips"] = ["198.51.100.42"]
+        safe_lfd = self._email(
+            "mail.corp-demo.net/INBOX",
+            "lfd on ns04.corp-demo.net: SSH login alert for user root from 198.51.100.42 (-)",
+            "Accepted publickey for root from 198.51.100.42",
+        )
+        self.assertEqual(route_email(safe_lfd, cfg_safe).lane, "digest")
+        safe_cpanel = self._email(
+            "Local Folders/temp/cpanel",
+            "[srv01.corp-demo.net] Root Login from 198.51.100.42",
+            "Root login from 198.51.100.42",
+        )
+        self.assertEqual(route_email(safe_cpanel, cfg_safe).lane, "digest")
+
         ticket = self._email("mail.corp-demo.net/INBOX", "Re: [Ticket#123456] Request failed", "Client reply")
         self.assertEqual(route_email(ticket, cfg).lane, "drop")
 
@@ -487,6 +557,74 @@ class TestRouterDigestAndStorm(unittest.TestCase):
 
         deb_sec = self._email("mail.corp-demo.net/INBOX", "Debian security status of dns2.corp-demo.net", "Packages ok")
         self.assertEqual(route_email(deb_sec, cfg).lane, "digest")
+
+        # Cross-folder fixes from real watcher.log audit
+        wazuh_proc = self._email("mail.corp-demo.net/INBOX", "lfd on srv01.corp-demo.net: Suspicious process running under user wazuh", "PID 451")
+        self.assertEqual(route_email(wazuh_proc, cfg).lane, "digest")
+        node_exp = self._email("mail.corp-demo.net/INBOX", "lfd on srv01.corp-demo.net: Suspicious process running under user node_exporter", "PID 247")
+        self.assertEqual(route_email(node_exp, cfg).lane, "digest")
+        bad_proc = self._email("mail.corp-demo.net/INBOX", "lfd on srv01.corp-demo.net: Suspicious process running under user nobody", "PID 999")
+        self.assertEqual(route_email(bad_proc, cfg).lane, "immediate")
+
+        redir = self._email("mail.corp-demo.net/INBOX", "[INFO] www redirects create @ node04.corp-demo.net", "created")
+        self.assertEqual(route_email(redir, cfg).lane, "drop")
+        static_w = self._email("mail.corp-demo.net/INBOX", "[STATIC WEB] created for demo.org", "done")
+        self.assertEqual(route_email(static_w, cfg).lane, "drop")
+        lw = self._email("mail.corp-demo.net/INBOX", "Logwatch for srv01.corp-demo.net (Linux)", "normal")
+        self.assertEqual(route_email(lw, cfg).lane, "digest")
+        lc = self._email("mail.corp-demo.net/INBOX", "srv01.corp-demo.net 2026-12-21 15:02 +0100 System Events", "This email is sent by logcheck.", sender="logcheck@srv01.corp-demo.net")
+        self.assertEqual(route_email(lc, cfg).lane, "digest")
+        cphulk = self._email("mail.corp-demo.net/INBOX", "[srv01.corp-demo.net] cPHulk blocked brute force", "blocked")
+        self.assertEqual(route_email(cphulk, cfg).lane, "digest")
+        resolved = self._email("Local Folders/ALERTS", "[5/5] [RESOLVED] datacenter humidifier", "resolved")
+        self.assertEqual(route_email(resolved, cfg).lane, "digest")
+
+        # Cross-folder WHM root login in INBOX honors known_ssh_ips
+        cfg_safe = self._cfg()
+        cfg_safe["routing"]["known_ssh_ips"] = ["198.51.100.42"]
+        whm_inbox = self._email("mail.corp-demo.net/INBOX", "WHM/cPanel root login alert on srv01.corp-demo.net from 198.51.100.42", "Root login")
+        self.assertEqual(route_email(whm_inbox, cfg_safe).lane, "digest")
+
+    def test_stale_backlog_cutoff_and_daily_llm_cap(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        import logging
+        import tb_watcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = StateDB(Path(tmp) / "state.db")
+            try:
+                old_dt = (datetime.now(timezone.utc) - timedelta(hours=10)).isoformat(timespec="seconds")
+                stale_em = self._email("Local Folders/ALERTS", "Old outage from days off", "Server down")
+                stale_em.date_iso = old_dt
+
+                cfg = self._cfg()
+                cfg.update({
+                    "state_dir": tmp,
+                    "redact_dictionary_path": str(Path(tmp) / "none.txt"),
+                    "notify_min_severity": "important",
+                    "max_emails_per_agy_batch": 6,
+                    "obsidian": {"vault_name": "myvault", "alerts_dir": str(Path(tmp) / "alerts")},
+                    "agy": {"binary": "agy", "model": "gemini-4-carbon-low", "timeout_seconds": 30},
+                    "limits": {"max_email_age_hours": 3, "max_llm_calls_per_run": 2, "max_llm_calls_per_day": 1},
+                    "digest": {"write_on_once": False},
+                    "pipeline_watchdog": {"enabled": False},
+                })
+                logger = logging.getLogger("test-stale")
+                with patch("tb_watcher.triage_batch_with_agy") as mock_agy:
+                    tb_watcher.process_emails_live([stale_em], cfg, logger, state=state, force_notify=False)
+                    mock_agy.assert_not_called()
+
+                # Daily cap: pre-fill today's call count to 1 == cap, fresh email must NOT call agy
+                today = datetime.now().astimezone().strftime("%Y-%m-%d")
+                state.increment_llm_calls(today, 1)
+                fresh_em = self._email("Local Folders/ALERTS", "Fresh alert hitting cap", "Disk 99%")
+                fresh_em.date_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+                with patch("tb_watcher.triage_batch_with_agy") as mock_agy:
+                    tb_watcher.process_emails_live([fresh_em], cfg, logger, state=state, force_notify=False)
+                    mock_agy.assert_not_called()
+            finally:
+                state.close()
 
     def test_retention_pruner_preserves_pinned_notes(self) -> None:
         from datetime import datetime, timezone

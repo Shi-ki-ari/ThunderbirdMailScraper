@@ -426,6 +426,61 @@ def prune_old_alerts(
     return stats
 
 
+def send_digest_notification(
+    day_str: str,
+    events: List[Dict[str, str]],
+    note_path: Path,
+    vault_name: str,
+    alerts_dir: Path,
+    pipeline_stale: bool = False,
+    helper_script: Optional[Path] = None,
+) -> None:
+    """Fire one clean KDE notification summarizing today's Daily Digest verdict."""
+    helper = helper_script or (Path(__file__).resolve().parent / "notify_helper.py")
+    failures = sum(1 for e in events if e.get("status") == "fail")
+    warnings = sum(1 for e in events if e.get("status") == "warn")
+    total = len(events)
+    ok_cnt = total - failures - warnings
+
+    if failures or pipeline_stale:
+        urgency = "normal"
+        icon = "dialog-warning"
+        title = f"[DAILY DIGEST] {failures} failure(s) today ({day_str})"
+    else:
+        urgency = "low"
+        icon = "mail-read"
+        title = f"[DAILY DIGEST] All routine checks OK ({day_str})"
+
+    body = (
+        f"{total} events tracked: {ok_cnt} OK/info, {warnings} warn, {failures} fail.\n"
+        f"Summary: {note_path.name}"
+    )
+    obsidian_uri = build_obsidian_uri(vault_name, alerts_dir, note_path)
+
+    subprocess.Popen(
+        [
+            sys.executable,
+            str(helper),
+            "--urgency",
+            urgency,
+            "--icon",
+            icon,
+            "--title",
+            title,
+            "--body",
+            body,
+            "--obsidian-uri",
+            obsidian_uri,
+            "--file-path",
+            str(note_path),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
 def build_obsidian_uri(vault_name: str, alerts_dir: Path, note_path: Path) -> str:
     """Build an `obsidian://open?vault=...&file=...` URI for direct click-to-open."""
     vault_root = alerts_dir.parent

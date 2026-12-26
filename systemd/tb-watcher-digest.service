@@ -1,0 +1,10 @@
+[Unit]
+Description=Thunderbird Daily Infrastructure Digest (tb-watcher)
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/scripts/tb-watcher/tb_watcher.py --digest --notify-digest
+KillMode=process
+TimeoutStartSec=60
+Nice=10

@@ -1,0 +1,9 @@
+[Unit]
+Description=Deliver Thunderbird Daily Infrastructure Digest at 20:00
+
+[Timer]
+OnCalendar=*-*-* 20:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

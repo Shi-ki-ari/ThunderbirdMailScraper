@@ -59,7 +59,23 @@
     "uptime_monitor_folders": [
       "UptimeMonitor"
     ],
+    "benign_lfd_process_users": [
+      "wazuh",
+      "node_exporter",
+      "prometheus",
+      "promtail",
+      "netdata"
+    ],
     "known_ssh_ips": []
+  },
+  "limits": {
+    "max_email_age_hours": 1,
+    "max_llm_calls_per_run": 2,
+    "max_llm_calls_per_day": 15
+  },
+  "digest": {
+    "write_on_once": false,
+    "notify_on_digest": true
   },
   "pipeline_watchdog": {
     "enabled": true,
@@ -68,7 +84,7 @@
   },
   "max_body_chars_for_llm": 4000,
   "max_excerpt_lines": 40,
-  "max_emails_per_agy_batch": 6,
+  "max_emails_per_agy_batch": 8,
   "agy": {
     "binary": "agy",
     "model": "gemini-4-carbon-low",
