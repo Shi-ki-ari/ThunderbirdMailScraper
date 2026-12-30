@@ -131,7 +131,7 @@ def render_obsidian_markdown(
     safe_excerpt_lines = scrub_secrets_only(email_obj.body_text).splitlines()
     truncated = len(safe_excerpt_lines) > max_excerpt_lines
     shown_lines = safe_excerpt_lines[:max_excerpt_lines]
-    lines.append("> [!quote]- Original Email Excerpt (secrets scrubbed)")
+    lines.append("> [!quote]- Original Email Excerpt (local only — passwords/keys stripped)")
     if shown_lines:
         for ex_line in shown_lines:
             lines.append(f"> {ex_line}" if ex_line else ">")

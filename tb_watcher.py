@@ -235,6 +235,7 @@ def cmd_bootstrap(cfg: Dict[str, Any], logger: logging.Logger) -> int:
     state = StateDB(Path(cfg["state_dir"]) / "state.db")
     try:
         count = bootstrap_offsets(folders, state)
+        state.set_meta("last_run_ts", str(time.time()))
     finally:
         state.close()
     logger.info("Bootstrapped EOF offsets for %d folders. Historical mail will not be re-scanned.", count)
@@ -463,7 +464,10 @@ def process_emails_live(
     storm_cooldown_sec = int(cfg.get("routing", {}).get("storm_cooldown_minutes", 60)) * 60
 
     limits_cfg = cfg.get("limits", {})
-    max_age_hours = float(limits_cfg.get("max_email_age_hours", 1))
+    if "max_email_age_minutes" in limits_cfg:
+        max_age_minutes = float(limits_cfg["max_email_age_minutes"])
+    else:
+        max_age_minutes = float(limits_cfg.get("max_email_age_hours", 0.42)) * 60.0
     max_calls_per_run = int(limits_cfg.get("max_llm_calls_per_run", 2))
     max_calls_per_day = int(limits_cfg.get("max_llm_calls_per_day", 15))
 
@@ -473,6 +477,7 @@ def process_emails_live(
     storm_suppressed = 0
     touched_days: set[str] = set()
     immediate_queue: List[Tuple[ParsedEmail, RouteDecision]] = []
+    batch_storm_keys: set[str] = set()
 
     now_ts = time.time()
     today_str = datetime.now().astimezone().strftime("%Y-%m-%d")
@@ -509,10 +514,10 @@ def process_emails_live(
             continue
 
         # Backlog / days-off guard: never burn LLM quota or popups on stale emails (live --once only)
-        if state and not force_notify and max_age_hours > 0:
+        if state and not force_notify and max_age_minutes > 0:
             email_ts = _parse_iso_ts(em.date_iso)
-            age_hours = (now_ts - email_ts) / 3600.0
-            if age_hours > max_age_hours:
+            age_minutes = (now_ts - email_ts) / 60.0
+            if age_minutes > max_age_minutes:
                 stale_skipped += 1
                 state.record_digest_event(
                     day=day_str,
@@ -523,14 +528,19 @@ def process_emails_live(
                     host=route.host,
                     folder=em.folder_label,
                     subject=em.subject,
-                    detail=f"Skipped stale backlog ({age_hours:.1f}h old): {em.subject[:80]}",
+                    detail=f"Skipped stale backlog ({age_minutes:.0f}m old): {em.subject[:80]}",
                     msg_key=em.msg_key,
                 )
                 state.mark_seen(em)
                 continue
 
-        # Lane 3 (IMMEDIATE): check storm cooldown before burning an agy -p call
+        # Lane 3 (IMMEDIATE): check storm cooldown + intra-batch dedup before burning an agy -p call
         if state and not force_notify:
+            if route.storm_key in batch_storm_keys:
+                storm_suppressed += 1
+                state.mark_seen(em)
+                logger.info("Intra-batch storm dedup suppressed duplicate for '%s'", route.storm_key)
+                continue
             hit = state.check_storm_cooldown(route.storm_key, now_ts, storm_cooldown_sec)
             if hit is not None:
                 existing_note, hit_count = hit
@@ -544,6 +554,7 @@ def process_emails_live(
                     Path(existing_note).name,
                 )
                 continue
+            batch_storm_keys.add(route.storm_key)
 
         immediate_queue.append((em, route))
 
@@ -743,6 +754,26 @@ def cmd_once(
         )
         state = StateDB(state_dir / "state.db")
         try:
+            now_ts = time.time()
+            gap_mins = float(cfg.get("limits", {}).get("skip_backlog_after_gap_minutes", 35))
+            last_run_raw = state.get_meta("last_run_ts")
+            state.set_meta("last_run_ts", str(now_ts))
+
+            if gap_mins > 0 and last_run_raw is not None and not force_notify:
+                try:
+                    elapsed_min = (now_ts - float(last_run_raw)) / 60.0
+                except ValueError:
+                    elapsed_min = 0.0
+                if elapsed_min > gap_mins:
+                    count = bootstrap_offsets(folders, state)
+                    logger.info(
+                        "Detected boot/wake after %.1f min gap (>%.0f min) — fast-forwarded %d folders to EOF (0 LLM calls, 0 popups).",
+                        elapsed_min,
+                        gap_mins,
+                        count,
+                    )
+                    return 0
+
             new_emails = read_new_messages(folders, state)
             if limit is not None and limit > 0:
                 new_emails = new_emails[:limit]

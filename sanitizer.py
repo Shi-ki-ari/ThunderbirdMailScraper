@@ -287,6 +287,8 @@ TICKET_RE = re.compile(
     re.IGNORECASE,
 )
 
+SSH_FP_RE = re.compile(r"\b(?:SHA256:[A-Za-z0-9+/=]{20,}|MD5:(?:[0-9a-fA-F]{2}:){15}[0-9a-fA-F]{2})\b")
+
 UNIX_HOME_RE = re.compile(r"(/home/)([a-zA-Z0-9._-]+)")
 
 # Existing tokens so later passes never touch placeholders already emitted.
@@ -476,6 +478,12 @@ class TokenVault:
         s = self._apply_outside_tokens(
             s,
             lambda seg: TICKET_RE.sub(lambda m: self.register("TICKET", m.group(0)), seg),
+        )
+
+        # 6b. SSH public-key fingerprints (reversible -> <<SSH_FP_N>> so they stitch back locally)
+        s = self._apply_outside_tokens(
+            s,
+            lambda seg: SSH_FP_RE.sub(lambda m: self.register("SSH_FP", m.group(0)), seg),
         )
 
         # 7. Unix home paths (/home/<user>)

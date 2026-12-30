@@ -37,6 +37,11 @@ LOGCHECK_SYSTEM_RE = re.compile(r"\bSystem\s+Events\s*$", re.IGNORECASE)
 LOGCHECK_SECURITY_RE = re.compile(r"\bSecurity\s+Events\s*$", re.IGNORECASE)
 CPHULK_SUBJ_RE = re.compile(r"\bcPHulk\b", re.IGNORECASE)
 BFD_RECOVERED_RE = re.compile(r"\bBFD\b.*\b(?:recovered|up|resolved)\b", re.IGNORECASE)
+FW_TABLE_ONLY_RE = re.compile(
+    r"^\s*\[fw\s+[^\]]+\].*\bfiles:0\s+ipfw:0\s+pf:0\s+tables:\d+\s+other:0\b",
+    re.IGNORECASE,
+)
+REPORT_MAILBOX_DIGEST_RE = re.compile(r"^\s*Report\s+mailboxes,\s+daily\s+digest\b", re.IGNORECASE)
 
 VZDUMP_SUBJ_RE = re.compile(r"^\s*vzdump\s+backup\s+status\b", re.IGNORECASE)
 VZDUMP_OK_RE = re.compile(r"backup\s+successful\b", re.IGNORECASE)
@@ -160,6 +165,7 @@ def make_storm_key(folder_basename: str, subject: str, host: str) -> str:
     s = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "<date>", s)
     s = re.sub(r"\b\d{2}:\d{2}(?::\d{2})?\b", "<time>", s)
     s = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b", "<ip>", s)
+    s = re.sub(r"#\d+\b", "#<n>", s)
     s = re.sub(r"\b\d{3,}\b", "<n>", s)
     s = re.sub(r"\s+", " ", s)[:90]
     return f"{folder_basename.lower()}|{host.lower()}|{s}"
@@ -366,7 +372,27 @@ def route_email(email_obj: ParsedEmail, cfg: Dict[str, Any]) -> RouteDecision:
             storm_key=storm_key,
         )
 
-    # 6. Cross-folder FreeBSD daily run / Logwatch / Logcheck / package update reports / routine UNSORTED crons
+    # 6. Cross-folder FreeBSD daily run / Logwatch / Logcheck / fw table-only drift / report digests / package update reports
+    if FW_TABLE_ONLY_RE.search(subj):
+        return RouteDecision(
+            lane="digest",
+            category="firewall_blocks",
+            status="info",
+            host=host,
+            detail=f"Dynamic firewall table update on {host}",
+            storm_key=storm_key,
+        )
+
+    if REPORT_MAILBOX_DIGEST_RE.search(subj):
+        return RouteDecision(
+            lane="digest",
+            category="cron_logs",
+            status="info",
+            host=host,
+            detail=subj[:90],
+            storm_key=storm_key,
+        )
+
     if LOGWATCH_SUBJ_RE.search(subj):
         return RouteDecision(
             lane="digest",

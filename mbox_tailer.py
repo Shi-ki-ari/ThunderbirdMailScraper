@@ -380,6 +380,10 @@ class StateDB:
                 day TEXT PRIMARY KEY,
                 call_count INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS watcher_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             """
         )
         self.conn.commit()
@@ -539,6 +543,21 @@ class StateDB:
                 last_notified_ts = excluded.last_notified_ts
             """,
             (storm_key, note_path, now_ts, now_ts, now_ts),
+        )
+        self.conn.commit()
+
+    def get_meta(self, key: str) -> Optional[str]:
+        row = self.conn.execute("SELECT value FROM watcher_meta WHERE key = ?", (key,)).fetchone()
+        return str(row[0]) if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO watcher_meta (key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, value),
         )
         self.conn.commit()
 

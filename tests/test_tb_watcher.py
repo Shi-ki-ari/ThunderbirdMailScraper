@@ -184,6 +184,15 @@ class TestSanitizerAndStitcher(unittest.TestCase):
             "Cron Daemon <root@<<HOST_1>>>",
         )
 
+        # SSH key fingerprints scrub reversibly to <<SSH_FP_1>> and stitch back cleanly
+        v3 = TokenVault()
+        fp = "SHA256:TestFingerprintAbCdEfGhIjKlMnOpQrStUvWxYz01234"
+        line = f"Accepted publickey for root from 10.0.0.5 ssh2: ED25519 {fp}"
+        scrubbed_fp = v3.sanitize(line)
+        self.assertNotIn(fp, scrubbed_fp)
+        self.assertIn("<<SSH_FP_1>>", scrubbed_fp)
+        self.assertIn(fp, v3.rehydrate(scrubbed_fp))
+
 
 class TestMboxTailer(unittest.TestCase):
     def _make_mbox_entry(
@@ -584,6 +593,94 @@ class TestRouterDigestAndStorm(unittest.TestCase):
         cfg_safe["routing"]["known_ssh_ips"] = ["198.51.100.42"]
         whm_inbox = self._email("mail.corp-demo.net/INBOX", "WHM/cPanel root login alert on srv01.corp-demo.net from 198.51.100.42", "Root login")
         self.assertEqual(route_email(whm_inbox, cfg_safe).lane, "digest")
+
+        # Dynamic firewall table-only drift -> digest; real ipfw/files change -> immediate
+        fw_tbl = self._email("mail.corp-demo.net/INBOX", "[fw gw01] #56 change: files:0 ipfw:0 pf:0 tables:1 other:0", "table cs_own_app")
+        self.assertEqual(route_email(fw_tbl, cfg).lane, "digest")
+        fw_real = self._email("mail.corp-demo.net/INBOX", "[fw gw01] #57 change: files:1 ipfw:1 pf:0 tables:0 other:0", "ipfw rule added")
+        self.assertEqual(route_email(fw_real, cfg).lane, "immediate")
+
+        # Daily report mailbox digest -> digest
+        rep_dig = self._email("mail.corp-demo.net/INBOX", "Report mailboxes, daily digest 2026-12-29: 149 rule matches", "summary")
+        self.assertEqual(route_email(rep_dig, cfg).lane, "digest")
+
+    def test_intra_batch_storm_dedup_and_boot_gap_fast_forward(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        import logging, time
+        import tb_watcher
+        from triage_agy import TriageDecision
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = StateDB(Path(tmp) / "state.db")
+            try:
+                now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+                em1 = self._email("Local Folders/ALERTS", "[fw gw01] #31 change: files:1 ipfw:1 pf:0 tables:0 other:0", "rule change 1")
+                em2 = self._email("Local Folders/ALERTS", "[fw gw01] #32 change: files:1 ipfw:1 pf:0 tables:0 other:0", "rule change 2")
+                em1.date_iso = now_iso
+                em2.date_iso = now_iso
+                em2.msg_key = "mid:<second-dup@test>"
+
+                cfg = self._cfg()
+                cfg.update({
+                    "state_dir": tmp,
+                    "redact_dictionary_path": str(Path(tmp) / "none.txt"),
+                    "notify_min_severity": "important",
+                    "max_emails_per_agy_batch": 8,
+                    "obsidian": {"vault_name": "myvault", "alerts_dir": str(Path(tmp) / "alerts")},
+                    "agy": {"binary": "agy", "model": "gemini-4-carbon-low", "timeout_seconds": 30},
+                    "limits": {"max_email_age_minutes": 25, "skip_backlog_after_gap_minutes": 35, "max_llm_calls_per_run": 2, "max_llm_calls_per_day": 15},
+                    "digest": {"write_on_once": False},
+                    "pipeline_watchdog": {"enabled": False},
+                })
+                logger = logging.getLogger("test-intra-storm")
+                fake_dec = [TriageDecision(0, "info", False, "t", "w", [], [])]
+                with patch("tb_watcher.triage_batch_with_agy", return_value=fake_dec) as mock_agy:
+                    tb_watcher.process_emails_live([em1, em2], cfg, logger, state=state, force_notify=False)
+                    self.assertEqual(mock_agy.call_count, 1)
+                    # Only 1 of the 2 duplicate #31/#32 alerts should reach agy -p
+                    sent_batch = mock_agy.call_args.kwargs["sanitized_batch"]
+                    self.assertEqual(len(sent_batch), 1)
+            finally:
+                state.close()
+
+        # Verify cmd_once fast-forwards without calling agy when last_run_ts > 35m ago
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile"
+            mail_dir = profile / "Mail" / "Local Folders"
+            mail_dir.mkdir(parents=True)
+            mbox = mail_dir / "ALERTS"
+            mbox.write_bytes(
+                b"From - Tue Dec 29 09:00:00 2026\nMessage-ID: <boot1@test>\nFrom: a@b.org\n"
+                b"Date: Tue, 29 Dec 2026 09:10:00 +0200\nSubject: Critical outage\n\nDown\n\n"
+            )
+            state_dir = Path(tmp) / "state"
+            st = StateDB(state_dir / "state.db")
+            st.set_offset(str(mbox), mbox.stat().st_ino, 0)
+            st.set_meta("last_run_ts", str(time.time() - 7200))  # 2h gap (laptop was off)
+            st.close()
+
+            cfg = self._cfg()
+            cfg.update({
+                "thunderbird_profile": str(profile),
+                "watch_roots": ["Mail"],
+                "exclude_folder_names": [],
+                "exclude_extensions": [".msf"],
+                "state_dir": str(state_dir),
+                "redact_dictionary_path": str(Path(tmp) / "none.txt"),
+                "obsidian": {"vault_name": "myvault", "alerts_dir": str(Path(tmp) / "alerts")},
+                "agy": {"binary": "agy", "model": "gemini-4-carbon-low", "timeout_seconds": 30},
+                "limits": {"max_email_age_minutes": 25, "skip_backlog_after_gap_minutes": 35, "max_llm_calls_per_run": 2, "max_llm_calls_per_day": 15},
+            })
+            logger = logging.getLogger("test-boot-gap")
+            with patch("tb_watcher.process_emails_live") as mock_live:
+                rc = tb_watcher.cmd_once(cfg, logger, limit=None, force_notify=False)
+                self.assertEqual(rc, 0)
+                mock_live.assert_not_called()
+            # Offset should now be fast-forwarded to EOF
+            st2 = StateDB(state_dir / "state.db")
+            self.assertEqual(st2.get_offset(str(mbox))[1], mbox.stat().st_size)
+            st2.close()
 
     def test_stale_backlog_cutoff_and_daily_llm_cap(self) -> None:
         from datetime import datetime, timedelta, timezone

@@ -69,7 +69,8 @@
     "known_ssh_ips": []
   },
   "limits": {
-    "max_email_age_hours": 1,
+    "max_email_age_minutes": 25,
+    "skip_backlog_after_gap_minutes": 35,
     "max_llm_calls_per_run": 2,
     "max_llm_calls_per_day": 15
   },
